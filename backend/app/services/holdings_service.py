@@ -29,6 +29,7 @@ import datetime
 import io
 import logging
 import math
+import statistics
 import threading
 import uuid
 from collections import defaultdict
@@ -241,6 +242,13 @@ def _resolve_nav(code: int, trade_date: datetime.date, typed: Any) -> Tuple[Deci
     if after is not None:
         nav_date, nav_f = after
         nav = _q(D(nav_f), NAV_Q)
+        if nav_date.weekday() >= 5:
+            # A liquid fund publishes weekends too, so this is a day missing from AMFI's data
+            # (some never carry a Saturday), not a holiday; Sunday is no business day. Its
+            # Sunday NAV is still what a Saturday order is allotted at.
+            return nav, "amfi_auto", nav_date, (
+                f"No NAV is on record for {trade_date.isoformat()}, so this is allotted at the fund's next NAV, "
+                f"{nav} on {nav_date.isoformat()} ({nav_date.strftime('%A')}), and recorded on that date.")
         return nav, "amfi_auto", nav_date, (
             f"No NAV was published on {trade_date.isoformat()} (a weekend or market holiday), so this is allotted at the "
             f"next business day's NAV, {nav} on {nav_date.isoformat()}, and recorded on that date.")
@@ -719,59 +727,148 @@ def _position_row(pos: ledger.Position, info: Dict[str, Any], portfolio_ids: Lis
     }
 
 
-#: "Earning now": each fund's NAV growth over this many calendar days, annualised. Long
-#: enough to smooth a liquid fund's day-to-day noise and about one F&O expiry cycle for an
-#: arbitrage fund; short enough to follow a change in interest rates within weeks (a 90-day
-#: window still showed a liquid fund at 6.50% a year when it had slipped to 5.73%).
-EARNING_NOW_DAYS = 30
+# --- Earning now ---------------------------------------------------------------------------
+#
+# What the money earns at today's rates, read off each fund's NAV (already net of its
+# expenses). A plain trailing return is the wrong reading for the funds it is shown for: it
+# mixes the rate with price swings that later reverse. Measured on 2026-11-09:
+#   * Liquid funds. A market-wide dip on 14-16 and 21-23 Oct pulled large liquid funds'
+#     30-day returns to 5.4-5.9% a year, while their weekend NAVs said 6.8-7.2%. No market is
+#     open on a weekend, so a weekend NAV's move is the interest alone (Saturday's and
+#     Sunday's moves were identical, week after week). Two such funds' 30-day returns were
+#     0.48 points apart; their weekend interest differed by 0.03.
+#   * Arbitrage funds. Single days moved +/-0.25% across all of them and reversed within
+#     days, so one day at either end of a 30-day return shifts it by ~2.4 points a year. It
+#     changed by a point a day, and a fund's rank in one window said nothing about the next
+#     (rank correlation -0.04 over 38 funds). Expiry-to-expiry was no cleaner: expiry day
+#     itself (29 Sep) fell 0.23% and recovered 0.27% the next day. A trend line through 60
+#     days of NAVs changed 0.07 points a day, and ranks partly held (0.43).
+#   * Every other fund held for income (money market, other debt): 30 days of NAV growth.
+
 #: Funds whose recent rate is a meaningful income rate. A month of an equity fund scaled to
 #: a year is noise (+3% in a month reads as 40% a year), so equity is shown as "-".
 EARNING_NOW_CLASSES = ("Cash & Liquid", "Debt")
-#: A fund earning this much less (percentage points a year) than another one held in the
-#: same SEBI category is flagged.
-EARNING_NOW_GAP_PP = 0.25
+#: Liquid and overnight funds: their weekend NAV moves over this many days. Two weekends --
+#: their running yield changed by up to 0.7 points from one weekend to the next in Oct 2026.
+EARNING_NOW_ACCRUAL_DAYS = 14
+#: ...needing at least this many days of weekend interest, else measured as trailing.
+EARNING_NOW_MIN_ACCRUAL_DAYS = 2
+#: Arbitrage funds: a trend line through this many calendar days of NAVs...
+EARNING_NOW_TREND_DAYS = 60
+#: ...of at least this many NAVs (60 days hold about 40 business days).
+EARNING_NOW_MIN_TREND_POINTS = 20
+#: Every other fund: its NAV growth over this many calendar days. Short enough to follow a
+#: change in interest rates within weeks (a 90-day window still showed a liquid fund at
+#: 6.50% a year when it had slipped to 5.73%).
+EARNING_NOW_DAYS = 30
+#: A fund earning this many points a year less than another held in the same SEBI category,
+#: measured the same way, is flagged. The trend's bar is higher: two arbitrage funds' 60-day
+#: trends still differ by about half a point from noise alone.
+EARNING_NOW_GAP_PP = {"accrual": 0.25, "trailing": 0.25, "trend": 1.0}
+
+_EarningRate = Optional[Tuple[float, datetime.date, datetime.date]]   # (daily rate, from, to)
+
+
+def _weekend_only(start: datetime.date, end: datetime.date) -> bool:
+    """Every day after `start` up to `end` is a Saturday or Sunday."""
+    return all((start + datetime.timedelta(days=k)).weekday() >= 5 for k in range(1, (end - start).days + 1))
+
+
+def _accrual_rate(series: Sequence[Tuple[datetime.date, float]], end: datetime.date) -> _EarningRate:
+    """The daily interest in a fund's weekend NAV moves over the last
+    EARNING_NOW_ACCRUAL_DAYS. It is the median day, so one misprinted weekend NAV leaves it
+    alone. (On 5-6 Sep 2026 one liquid fund printed -3.00% and then +14.64%.) None when the
+    fund has too few weekend NAVs. Also None when it copies Friday's NAV onto the weekend: a
+    zero move carries no interest, and its Monday NAV holds the weekend's interest along
+    with the market's move."""
+    lo = end - datetime.timedelta(days=EARNING_NOW_ACCRUAL_DAYS)
+    days: List[float] = []
+    first = last = None
+    for (a, x), (b, y) in zip(series, series[1:]):
+        if b <= lo or b > end or x <= 0 or not _weekend_only(a, b):
+            continue
+        if y == x:
+            return None
+        span = (b - a).days         # Friday to Sunday when the fund skips Saturdays
+        days += [(y / x) ** (1.0 / span) - 1.0] * span
+        first, last = first or a + datetime.timedelta(days=1), b
+    if len(days) < EARNING_NOW_MIN_ACCRUAL_DAYS:
+        return None
+    return statistics.median(days), first, last
+
+
+def _trend_rate(series: Sequence[Tuple[datetime.date, float]], end: datetime.date) -> _EarningRate:
+    """The daily rate of the least-squares line through log NAV over the last
+    EARNING_NOW_TREND_DAYS. Every NAV counts, so a day's swing in futures prices at either
+    end barely moves it. None for a fund younger than the window."""
+    lo = end - datetime.timedelta(days=EARNING_NOW_TREND_DAYS)
+    if not series or series[0][0] >= lo:
+        return None                 # no NAV before the window: younger than it
+    pts = [(d, v) for d, v in series if lo <= d <= end and v > 0]
+    if len(pts) < EARNING_NOW_MIN_TREND_POINTS:
+        return None
+    t = [float((d - end).days) for d, _ in pts]
+    y = [math.log(v) for _, v in pts]
+    t_mean, y_mean = sum(t) / len(t), sum(y) / len(y)
+    sxx = sum((a - t_mean) ** 2 for a in t)
+    slope = sum((a - t_mean) * (b - y_mean) for a, b in zip(t, y)) / sxx
+    return math.expm1(slope), pts[0][0], pts[-1][0]
+
+
+def _trailing_rate(series: Sequence[Tuple[datetime.date, float]], end: datetime.date, end_nav: float) -> _EarningRate:
+    """The average day of NAV growth since the last NAV on or before EARNING_NOW_DAYS ago.
+    None for a fund younger than the window: no rate rather than a guess."""
+    cutoff = end - datetime.timedelta(days=EARNING_NOW_DAYS)
+    start = next((pt for pt in reversed(series) if pt[0] <= cutoff), None)
+    if start is None or start[1] <= 0 or (end - start[0]).days <= 0:
+        return None
+    return (end_nav / start[1]) ** (1.0 / (end - start[0]).days) - 1.0, start[0], end
 
 
 def _attach_earning_now(positions: List[Dict[str, Any]]) -> Dict[str, Any]:
-    """Per fund: what it is earning at today's rates -- its last EARNING_NOW_DAYS of NAV
-    growth, annualised (the NAV is already net of the fund's expenses) -- and that rate on
-    today's value per day. Flags a fund trailing another held in the same SEBI category.
-    Returns the portfolio-level figures for the KPIs: the value-weighted rate over the funds
-    that have one, rupees a day, and the share of the money it covers.
+    """Per fund: what it is earning at today's rates, and that rate on today's value per
+    day. Arbitrage funds are measured by their NAV's trend line. Funds with weekend NAVs
+    are measured by their weekend interest, the rest by trailing growth (see the notes
+    above). Flags a fund that trails another held in the same SEBI category when both are
+    measured the same way. Returns the portfolio-level figures for the KPIs: the mix's
+    rate over the funds that have one, rupees a day, and the share of the money it covers.
 
-    A recent rate, not a forecast: liquid yields follow RBI rates, arbitrage returns move
-    with the monthly expiry cycle."""
+    A recent rate, not a forecast: liquid yields follow RBI rates, and arbitrage returns
+    follow the futures premium."""
     for p in positions:
-        p.update(earning_now_pct=None, earning_now_per_day=None, earning_now_from=None, earning_now_behind=None)
+        p.update(earning_now_pct=None, earning_now_per_day=None, earning_now_method=None,
+                 earning_now_from=None, earning_now_to=None, earning_now_behind=None)
     eligible = [p for p in positions if not p["is_closed"] and p.get("asset_class") in EARNING_NOW_CLASSES
                 and p.get("latest_nav") and _as_date(p.get("latest_date"))]
-    starts = hdb.navs_on_or_before({p["scheme_code"]: _as_date(p["latest_date"]) - datetime.timedelta(days=EARNING_NOW_DAYS)
-                                    for p in eligible})
+    longest = datetime.timedelta(days=max(EARNING_NOW_ACCRUAL_DAYS, EARNING_NOW_TREND_DAYS, EARNING_NOW_DAYS))
+    series = hdb.nav_windows({p["scheme_code"]: (_as_date(p["latest_date"]) - longest, _as_date(p["latest_date"]))
+                              for p in eligible})
     for p in eligible:
-        start = starts.get(p["scheme_code"])
-        if not start:
-            continue    # younger than the window: no rate rather than a guess
-        start_date, start_nav = start
-        days = (_as_date(p["latest_date"]) - start_date).days
-        if days <= 0 or start_nav <= 0:
+        pts, end = series.get(p["scheme_code"], []), _as_date(p["latest_date"])
+        if p.get("sebi_category") == "Arbitrage Fund":
+            method, found = "trend", _trend_rate(pts, end)
+        else:
+            method, found = "accrual", _accrual_rate(pts, end)
+            if found is None:
+                method, found = "trailing", _trailing_rate(pts, end, p["latest_nav"])
+        if found is None:
             continue
-        # The fund's average day over the window, compounded to a year. Rupees a day are
-        # that day's growth on today's value -- not the yearly rate / 365, which overstates
-        # a day by about half the rate (~2.8% at 5.5% a year) because the rate compounds.
-        daily = (p["latest_nav"] / start_nav) ** (1.0 / days) - 1.0
-        p["earning_now_pct"] = ((1.0 + daily) ** 365.0 - 1.0) * 100.0
-        p["earning_now_per_day"] = p["current_value"] * daily
-        p["earning_now_from"] = start_date.isoformat()
+        daily, start, stop = found
+        # The fund's day compounded to a year. Rupees a day are that day's growth on today's
+        # value -- not the yearly rate / 365, which overstates a day by about half the rate
+        # (~2.8% at 5.5% a year) because the rate compounds.
+        p.update(earning_now_pct=((1.0 + daily) ** 365.0 - 1.0) * 100.0, earning_now_per_day=p["current_value"] * daily,
+                 earning_now_method=method, earning_now_from=start.isoformat(), earning_now_to=stop.isoformat())
 
-    by_category: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    peer_groups: Dict[Tuple[str, str], List[Dict[str, Any]]] = defaultdict(list)
     for p in eligible:
         if p["earning_now_pct"] is not None and p.get("sebi_category"):
-            by_category[p["sebi_category"]].append(p)
-    for peers in by_category.values():
+            peer_groups[(p["sebi_category"], p["earning_now_method"])].append(p)
+    for (_, method), peers in peer_groups.items():
         best = max(peers, key=lambda q: q["earning_now_pct"])
         for p in peers:
             gap = best["earning_now_pct"] - p["earning_now_pct"]
-            if p is not best and gap >= EARNING_NOW_GAP_PP:
+            if p is not best and gap >= EARNING_NOW_GAP_PP[method]:
                 p["earning_now_behind"] = {"pp": gap, "than": best["display_name"],
                                            "rupees_per_year": p["current_value"] * gap / 100.0}
 
@@ -786,7 +883,8 @@ def _attach_earning_now(positions: List[Dict[str, Any]]) -> Dict[str, Any]:
         "earning_now_pct": ((1.0 + per_day / rated_value) ** 365.0 - 1.0) * 100.0 if rated_value > 0 else None,
         "earning_now_per_day": per_day if rated else None,
         "earning_now_coverage_pct": rated_value / total * 100.0 if total > 0 else None,
-        "earning_now_days": EARNING_NOW_DAYS,
+        "earning_now_windows": {"accrual": EARNING_NOW_ACCRUAL_DAYS, "trend": EARNING_NOW_TREND_DAYS,
+                                "trailing": EARNING_NOW_DAYS},
     }
 
 

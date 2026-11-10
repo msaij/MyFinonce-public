@@ -50,7 +50,9 @@ import {
   EARNING_NOW_FULL_AT_PP,
   EARNING_NOW_REFERENCE_PCT,
   WARNING_BADGES,
+  dayMoveSpan,
   dayTotals,
+  earningNowBasis,
   earningNowShade,
   formatMovePct,
   formatTer,
@@ -189,6 +191,8 @@ function HoldingsContent() {
   );
   const txnGroups = useMemo(() => groupTransactionsByFund(txnsQ.data ?? []), [txnsQ.data]);
   const closedCount = (summary?.positions ?? []).filter((p) => p.is_closed).length;
+  // Over every position, closed ones included, as the tile sums them.
+  const daySpan = dayMoveSpan(summary?.positions ?? []);
   const noPortfolios = portfoliosQ.isSuccess && active.length === 0;
   const emptyLedger = summary && summary.kpis.transactions === 0;
 
@@ -302,14 +306,14 @@ function HoldingsContent() {
       {
         key: "earning_now_pct",
         label: "Earning now",
-        tooltip: "What this fund is earning at today's rates: its NAV growth over the last 30 days, scaled to a year (the NAV is already net of its expenses), and what your value earns on an average day at it. The shade is measured against your 7% a year reference: grey at it, red below and green above, deeper the further away (full at 4% and 10%). A recent rate, not a forecast. ⚠ marks a fund earning noticeably less than another one you hold in the same category. Equity funds show — because a month's move scaled to a year is noise; so do funds with under 30 days of NAVs.",
+        tooltip: "What this fund is earning at today's rates, scaled to a year (the NAV is already net of its expenses), and what your value earns on an average day at it. Liquid and overnight funds: the interest in their weekend NAVs over the last two weeks, because no market is open on a weekend and weekday price swings would hide the rate. Arbitrage funds: a trend line through their last 60 days of NAVs, because one day's swing in futures prices would move a monthly return by points. Other funds: NAV growth over the last 30 days. Hover a rate for its dates. The shade is measured against your 7% a year reference: grey at it, red below and green above, deeper the further away (full at 4% and 10%). A recent rate, not a forecast. ⚠ marks a fund earning noticeably less than another one you hold in the same category: 0.25 points a year, or a full point for arbitrage funds, whose trends differ by about half a point from noise alone. Equity funds show — because a month's move scaled to a year is noise; so do funds younger than their window.",
         sortValue: (r) => (r.earning_now_pct as number | null) ?? null,
         render: (r) => {
           const p = r as unknown as Position;
           if (p.earning_now_pct == null) return <span style={{ color: "var(--mf-muted)" }}>—</span>;
           const behind = p.earning_now_behind;
           return (
-            <span title={p.earning_now_from && p.latest_date ? `NAV growth from ${formatDate(p.earning_now_from)} to ${formatDate(p.latest_date)}, annualised` : undefined}>
+            <span title={earningNowBasis(p)}>
               <span className="rounded px-1 tabular-nums" style={{ background: earningNowShade(p.earning_now_pct) ?? undefined }}>{p.earning_now_pct.toFixed(2)}%</span>
               {behind && (
                 <span
@@ -581,10 +585,10 @@ function HoldingsContent() {
                 tooltip={
                   <FormulaTooltip
                     fixed
-                    estHeight={400}
+                    estHeight={480}
                     label="Earning now"
-                    formula={"(1 + day)^365 − 1, day = Σ value × ((NAV today ÷ NAV 30 days ago)^(1 ÷ days) − 1) ÷ Σ value"}
-                    description={`What your money is earning at today's rates: each fund's average day over its last ${k.earning_now_days ?? 30} days of NAVs, weighted by how much you hold in it, then compounded to a year. The shade is measured against your ${EARNING_NOW_REFERENCE_PCT}% a year reference: grey at it, red below and green above, deeper the further away (full at ${EARNING_NOW_REFERENCE_PCT - EARNING_NOW_FULL_AT_PP}% and ${EARNING_NOW_REFERENCE_PCT + EARNING_NOW_FULL_AT_PP}%). The NAV is already net of the fund's expenses, so this is what you actually earn. The rupees a day are what today's value earns on an average day at that rate. It is a recent rate, not a forecast: liquid fund yields follow RBI rates, and arbitrage funds move with the monthly F&O expiry. Equity funds are left out, because a month's move scaled to a year is noise.${
+                    formula={"(1 + day)^365 − 1, day = Σ value × fund's day ÷ Σ value"}
+                    description={`What your money is earning at today's rates: each fund's day, weighted by how much you hold in it, then compounded to a year. A fund's day is read the way that shows its rate rather than its price swings. Liquid and overnight funds: the median day of interest in their weekend NAVs over the last ${k.earning_now_windows?.accrual ?? 14} days (no market is open on a weekend, so the move is interest alone). Arbitrage funds: the trend line through their last ${k.earning_now_windows?.trend ?? 60} days of NAVs, which one day's swing in futures prices barely moves. Other funds: their average day over the last ${k.earning_now_windows?.trailing ?? 30} days. The shade is measured against your ${EARNING_NOW_REFERENCE_PCT}% a year reference: grey at it, red below and green above, deeper the further away (full at ${EARNING_NOW_REFERENCE_PCT - EARNING_NOW_FULL_AT_PP}% and ${EARNING_NOW_REFERENCE_PCT + EARNING_NOW_FULL_AT_PP}%). The NAV is already net of the fund's expenses, so this is what you actually earn. The rupees a day are what today's value earns on an average day at that rate. It is a recent rate, not a forecast: liquid fund yields follow RBI rates, and arbitrage returns follow the futures premium. Equity funds are left out, because a month's move scaled to a year is noise.${
                       k.gain_vs_peers != null && k.peer_gain != null
                         ? ` "vs avg funds": you made ${formatSignedInr(k.peer_gain + k.gain_vs_peers)}; the same money, paid in on the same dates (same allotment NAV date and stamp duty) into each fund's category average, would have made ${formatSignedInr(k.peer_gain)}.`
                         : ""
@@ -669,13 +673,21 @@ function HoldingsContent() {
                   title="1-day change"
                   value={formatSignedInr(k.day_change)}
                   tone={toneOf(k.day_change)}
-                  sub={`${formatMovePct(k.day_change_pct)}${k.day_benchmark_pct !== null ? ` · peers ${formatMovePct(k.day_benchmark_pct)}` : ""}`}
+                  sub={
+                    <>
+                      {formatMovePct(k.day_change_pct)}
+                      {k.day_benchmark_pct !== null ? ` · peers ${formatMovePct(k.day_benchmark_pct)}` : ""}
+                      {/* Over a weekend the funds' latest moves span several days and end on
+                          different dates; a bare "1-day" would hide that. */}
+                      {daySpan && <span style={{ color: "var(--mf-muted)" }}> · {daySpan}</span>}
+                    </>
+                  }
                   subTone={toneOf(k.day_change_pct)}
                   tooltip={
                     <FormulaTooltip
                       label="1-day change"
                       formula="Vₜ − Vₜ₋₁ − Fₜ"
-                      description="The total of the 1D gain column in the Holdings table: each fund's own latest NAV move, on the units you held before it (units bought at the latest NAV have not moved yet). When AMFI has priced only some funds for the newest date, the others count their own latest move, so nothing already published is left out and no fund is counted as unchanged. The percentage is on what those units were worth before the move; peers are each fund's SEBI category over that same fund's move, weighted the same way."
+                      description="The total of the 1D gain column in the Holdings table: each fund's own latest NAV move, on the units you held before it (units bought at the latest NAV have not moved yet). When AMFI has priced only some funds for the newest date, the others count their own latest move, so nothing already published is left out and no fund is counted as unchanged. Over a weekend or holiday, liquid funds publish every day while the others stop at the last business day, so the moves span more than one day; the dates they run between are then shown beside the percentage. The percentage is on what those units were worth before the move; peers are each fund's SEBI category over that same fund's move, weighted the same way."
                     />
                   }
                 />
@@ -697,8 +709,8 @@ function HoldingsContent() {
                       w.available ? (
                         <FormulaTooltip
                           align={i === all.length - 1 ? "right" : "center"}
-                          label={`Last ${w.days} NAV days`}
-                          description={`${w.start ? `From ${formatDate(w.start)}, time-weighted. ` : ""}Averages ${formatSignedPct(w.avg_daily_pct, 3)} a day, compounded.${w.excess_pp !== null ? ` ${excessText(w.excess_pp).replace(/^./, (c) => c.toUpperCase())} (${recentQ.data?.benchmark_name ?? "benchmark"}).` : ""}`}
+                          label={`Last ${w.days} business days`}
+                          description={`${w.start ? `From the ${formatDate(w.start)} close to the newest NAV, time-weighted. ` : ""}Averages ${formatSignedPct(w.avg_daily_pct, 3)} a business day, compounded.${w.excess_pp !== null ? ` ${excessText(w.excess_pp).replace(/^./, (c) => c.toUpperCase())} (${recentQ.data?.benchmark_name ?? "benchmark"}).` : ""}`}
                         />
                       ) : undefined
                     }
@@ -708,8 +720,9 @@ function HoldingsContent() {
               {(recentQ.data?.windows?.length ?? 0) > 0 && (
                 <p className="mt-1 text-xs" style={{ color: "var(--mf-muted)" }}>
                   1-day change is the total of the 1D gain column in the Holdings table. The other tiles are the movement of the holdings
-                  over the last few NAV days, time-weighted — money paid in during a window is not counted as a gain, though its stamp
-                  duty counts against the window, as it does against Total gain; the peers pay the same.{" "}
+                  over the last few business days, time-weighted, up to the newest NAV — so a liquid fund&apos;s weekend and holiday
+                  accrual is in them, and a weekend never makes up a window by itself. Money paid in during a window is not counted as a
+                  gain, though its stamp duty counts against the window, as it does against Total gain; the peers pay the same.{" "}
                   {recentQ.data?.benchmark_name && !recentQ.data.benchmark_name.startsWith("Category blend")
                     ? `On those tiles “peers” is your chosen benchmark, ${recentQ.data.benchmark_name}, over the same window.`
                     : "On those tiles “peers” is the same window for the average fund in each of your funds’ SEBI categories, weighted like your portfolio."}

@@ -82,10 +82,14 @@ class BulkResult:
     so callers can report real ingest counts instead of input-payload sizes.
 
     `rows_written` counts rows *submitted*, not rows changed: an upsert whose
-    `update_where` suppressed a no-op rewrite still counts here. Callers that
-    report this to a user should say "synced", not "added"."""
+    `update_where` suppressed a no-op rewrite still counts here. `rows_changed` is
+    Postgres's own count of rows the merge inserted or rewrote, so a row left alone
+    by `update_where` or DO NOTHING is not in it. Report `rows_changed` to a user:
+    the nightly refresh re-reads a file the 23:30 sync already stored, and it said
+    "synced 14,441 NAV records" while storing none."""
 
     rows_written: int = 0
+    rows_changed: int = 0
     batches: int = 0
     retries: int = 0
     elapsed_seconds: float = 0.0
@@ -112,6 +116,7 @@ def build_merge(
     staging_table: str,
     update: Optional[Any] = None,
     update_where: Optional[str] = None,
+    source_where: Optional[str] = None,
 ) -> pgsql.Composed:
     """Builds the `INSERT INTO <table> SELECT ... FROM <staging> ON CONFLICT` merge.
 
@@ -134,6 +139,12 @@ def build_merge(
     dirties every page in the range, which means WAL traffic and dead tuples for
     autovacuum to reclaim, for no change in the data.
 
+    ``source_where`` filters the incoming rows before they reach the table, so it
+    governs inserts as well as updates. The staging table is aliased ``incoming``
+    for it, and its subqueries read ``table`` as it stood before the statement --
+    rows the same batch inserts are not visible to them. Left out, the generated
+    SQL is exactly what it was before this option existed.
+
     ``SELECT DISTINCT ON`` guards against duplicate keys *within one batch*.
     Postgres raises "ON CONFLICT DO UPDATE command cannot affect row a second
     time" if the source contains the same key twice, which would abort the
@@ -152,15 +163,18 @@ def build_merge(
     col_idents = pgsql.SQL(", ").join(pgsql.Identifier(c) for c in columns)
     key_idents = pgsql.SQL(", ").join(pgsql.Identifier(c) for c in conflict_columns)
 
+    source = pgsql.Identifier(staging_table)
+    if source_where:
+        source = source + pgsql.SQL(" AS incoming WHERE ") + pgsql.SQL(source_where)
     head = pgsql.SQL(
         "INSERT INTO {table} ({cols})\n"
-        "SELECT DISTINCT ON ({keys}) {cols} FROM {staging} ORDER BY {keys}\n"
+        "SELECT DISTINCT ON ({keys}) {cols} FROM {source} ORDER BY {keys}\n"
         "ON CONFLICT ({keys}) "
     ).format(
         table=pgsql.Identifier(table),
         cols=col_idents,
         keys=key_idents,
-        staging=pgsql.Identifier(staging_table),
+        source=source,
     )
 
     if update is DO_NOTHING:
@@ -228,6 +242,7 @@ def upsert(
     rows: Iterable[Sequence[Any]],
     update: Optional[Any] = None,
     update_where: Optional[str] = None,
+    source_where: Optional[str] = None,
     # Resolved from the module constant at call time, not bound as a default at
     # definition time, so adjusting DEFAULT_BATCH_SIZE actually takes effect.
     batch_size: Optional[int] = None,
@@ -264,7 +279,7 @@ def upsert(
     staging = f"{_STAGING_PREFIX}{table}"
     staging_ident = pgsql.Identifier(staging)
     types = _column_types(con, table, columns)
-    merge_sql = build_merge(table, columns, conflict_columns, staging, update, update_where)
+    merge_sql = build_merge(table, columns, conflict_columns, staging, update, update_where, source_where)
     copy_sql = pgsql.SQL("COPY {} ({}) FROM STDIN").format(
         staging_ident, pgsql.SQL(", ").join(pgsql.Identifier(c) for c in columns)
     )
@@ -299,6 +314,9 @@ def upsert(
                         for row in batch:
                             copy.write_row(row)
                     con.execute(merge_sql)
+                    # Read before commit, which leaves no rowcount behind. A failed attempt
+                    # never reaches the += below, so a retried batch is counted once.
+                    batch_changed = max(con.rowcount or 0, 0)
                     if owns_transaction:
                         con.commit()
                     break
@@ -321,6 +339,7 @@ def upsert(
                     time.sleep(retry_delay_seconds * attempt)
 
             result.rows_written += len(batch)
+            result.rows_changed += batch_changed
             result.batches += 1
     finally:
         try:

@@ -68,20 +68,37 @@ def test_legacy_and_current_labels_of_one_sebi_category_are_one_peer_group():
     assert out["peer_group"] == "Liquid Fund - Direct"
 
 
-def test_a_category_that_mixes_asset_classes_is_split_by_asset_class():
+def test_an_index_fund_is_ranked_among_funds_tracking_the_same_index():
     """UTI Nifty 50 Index Fund was ranked 281 of 330 "Index Funds", a group that also held
-    target-maturity gilt and PSU-bond index funds; among equity index funds it is 187 of 235."""
+    target-maturity gilt and PSU-bond index funds. Split by asset class it was still ranked
+    against Nifty Next 50 and small-cap trackers, so it ranked by which index rose. Its peers
+    are the funds tracking the Nifty 50."""
     cat = "Other Scheme - Index Funds"
     peers = _peers([
         (1, "X Nifty 50 Index Fund", cat, "Other / Index / ETF", "Direct", "Growth", -7.0, None, 0.2, "official", "2026-09-24", "2015-01-01"),
+        (5, "V Nifty 50 Index Fund", cat, "Other / Index / ETF", "Direct", "Growth", -6.9, None, 0.1, "official", "2026-09-24", "2015-01-01"),
         (2, "Y Nifty Next 50 Index Fund", cat, "Other / Index / ETF", "Direct", "Growth", -3.0, None, 0.3, "official", "2026-09-24", "2015-01-01"),
         (3, "Z Nifty SDL Jun 2028 Index Fund", cat, "Other / Index / ETF", "Direct", "Growth", 5.5, None, 0.2, "official", "2026-09-24", "2015-01-01"),
         (4, "W CRISIL-IBX Gilt Index Fund", cat, "Other / Index / ETF", "Direct", "Growth", 6.0, None, 0.2, "official", "2026-09-24", "2015-01-01"),
     ])
-    fund = {"category": cat, "plan_type": "Direct", "asset_class": "Equity", "return_1y_pct": -7.0,
-            "return_3y_cagr_pct": None, "is_idcw": False}
+    fund = {"category": cat, "scheme_name": "X Nifty 50 Index Fund", "plan_type": "Direct", "asset_class": "Equity",
+            "return_1y_pct": -7.0, "return_3y_cagr_pct": None, "is_idcw": False}
     out = cmp.peer_context(fund, peers)
-    assert out["n_1y"] == 2 and out["rank_1y"] == 2
+    assert out["n_1y"] == 2 and out["rank_1y"] == 2 and out["median_1y_pct"] == pytest.approx(-6.95)
+    assert out["peer_group"] == "Tracks Nifty 50 - Direct"
+
+
+def test_an_index_fund_whose_name_names_no_index_keeps_its_category_split_by_asset_class():
+    cat = "Other Scheme - Index Funds"
+    peers = _peers([
+        (1, "Alpha Passive Fund", cat, "Other / Index / ETF", "Direct", "Growth", 1.0, None, 0.2, "official", "2026-09-24", "2015-01-01"),
+        (2, "Beta Passive Fund", cat, "Other / Index / ETF", "Direct", "Growth", 2.0, None, 0.2, "official", "2026-09-24", "2015-01-01"),
+    ])
+    peers["asset_class"] = ["Equity", "Debt"]
+    fund = {"category": cat, "scheme_name": "Alpha Passive Fund", "plan_type": "Direct", "asset_class": "Equity",
+            "return_1y_pct": 1.0, "return_3y_cagr_pct": None, "is_idcw": False}
+    out = cmp.peer_context(fund, peers)
+    assert out["n_1y"] == 1
     assert out["peer_group"] == "Index Funds (Equity) - Direct"
 
 

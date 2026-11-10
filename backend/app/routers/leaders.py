@@ -8,6 +8,7 @@ from app.core.serialize import df_to_records, sanitize_floats
 from app.classification import ASSET_CLASSES
 from app.db import queries as db
 from app.services import leaders as leaders_service
+from app.services import market
 
 router = APIRouter(prefix="/api/leaders", tags=["leaders"])
 
@@ -56,23 +57,16 @@ def get_leaders(
     scan_lookback = vol_lookback
     if start and end and db._vol_start_for(vol_lookback, start, end) == db._vol_start_for("1Y", start, end):
         scan_lookback = "1Y"
-    df_all = db.get_advanced_leaders_dataframe(
-        broad_cat=broad_cat or "All Categories",
-        sub_cat=sub_cat or "All Sub-Categories",
-        plan_type=plan_type,
-        option_type=option_type,
-        start_date=start,
-        end_date=end,
-        vol_lookback=scan_lookback,
-    )
-    exclusions = dict(df_all.attrs.get("exclusions", {}))
-    window = dict(df_all.attrs.get("window", {}))
+    # The whole market ranked once per window, plan, option and lookback (shared with the
+    # headline tiles), then narrowed: the asset-class and category filters never move a
+    # peer median, so changing them no longer re-runs the ranking.
+    ranked = market.ranked_market(start, end, plan_type, option_type, scan_lookback)
+    exclusions = dict(ranked.attrs.get("exclusions", {}))
+    window = dict(ranked.attrs.get("window", {}))
     # Filter choices from every fund ranked in this window (not just the filtered ones), so
     # the dropdowns offer exactly what exists: asset class -> its categories.
-    categories_by_class: dict = dict(df_all.attrs.get("categories_by_class", {}))
-    official = db.get_official_returns_by_scheme()
-    if not df_all.empty and not official.empty:
-        df_all = df_all.merge(official, on="scheme_code", how="left")
+    categories_by_class: dict = dict(ranked.attrs.get("categories_by_class", {}))
+    df_all = market.filter_ranked(ranked, broad_cat, sub_cat)
     result = leaders_service.build_leaders_dataset(df_all, search_query=search)
     return {
         "rows": df_to_records(result["rows"]),

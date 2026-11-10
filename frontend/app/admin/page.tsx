@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 
@@ -9,13 +9,12 @@ import { AppShell } from "@/components/layout/AppShell";
 import { StatCard } from "@/components/shared/StatCard";
 import { Banner } from "@/components/shared/Banner";
 import { StatusPill } from "@/components/layout/StatusPill";
-import { formatDate } from "@/lib/format";
+import { formatDate, formatDateTimeIst } from "@/lib/format";
 import { useLogStream } from "@/lib/hooks";
-import { ApiError, getAdminToken, setAdminToken } from "@/lib/api/client";
+import { ApiError, clearAdminToken, getAdminToken, setAdminToken } from "@/lib/api/client";
 import { getMetaStatus, getDataQuality } from "@/lib/api/meta";
 import {
   getAdminStatus,
-  getVerification,
   runFullRefresh,
   triggerDailySync,
   triggerTerSync,
@@ -28,12 +27,27 @@ import {
   getTerBackfillMonthCount,
   getLatestAudit,
   runAudit,
+  type AdminStatus,
   type AuditCheck,
   type SyncJobKind,
   type SyncJobRecord,
   type SyncJobStatus,
 } from "@/lib/api/admin";
-import { durationText, nextScheduledRun, refreshSteps, triggerText, untilText, whenText, type RefreshStep } from "@/lib/syncJobs";
+import {
+  backfillEndBanner,
+  clockSkewText,
+  durationText,
+  nextScheduledRun,
+  refreshSteps,
+  serverClockOffsetMs,
+  stalledText,
+  runLabel,
+  runningForText,
+  triggerText,
+  untilText,
+  whenText,
+  type RefreshStep,
+} from "@/lib/syncJobs";
 
 const EARLIEST_BACKFILL_YEAR = 2000;
 
@@ -58,9 +72,16 @@ function adminErrorText(error: unknown): string {
   return err?.message ?? String(error);
 }
 
-function epochToStr(seconds: number | null): string {
-  if (!seconds) return "-";
-  return new Date(seconds * 1000).toLocaleString("en-IN", { day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit" });
+/** Whether anything is writing right now -- a sync job or either backfill. The page polls
+ *  fast only then; otherwise every 30s is plenty for a status page and spares the server
+ *  the coverage and stats queries six times a minute per open tab. */
+function anythingRunning(s: AdminStatus | undefined): boolean {
+  return !!(s?.sync_job?.is_running || s?.backfill_status?.is_running || s?.ter_backfill_status?.is_running);
+}
+
+/** Whole days from one ISO date to another ("2026-11-06" -> "2026-11-09" is 3). */
+function daysBetween(fromIso: string, toIso: string): number {
+  return Math.round((Date.parse(toIso) - Date.parse(fromIso)) / 86_400_000);
 }
 
 /** The last run of one sync kind: when, why, how long, and what it said. */
@@ -85,17 +106,18 @@ const JOB_ROWS: { kind: SyncJobKind; label: string; when: string }[] = [
 
 /** Each sync kind's last run, from records kept in the database -- so, unlike the in-memory
  *  counters this replaces, a restart does not wipe it back to "None yet". */
-function SyncHistoryTable({ job }: { job: SyncJobStatus }) {
+function SyncHistoryTable({ job, now }: { job: SyncJobStatus; now: number }) {
   const cell = "px-3 py-2 align-top";
   return (
     <div className="mt-3 overflow-x-auto rounded-xl border" style={{ borderColor: "var(--mf-border)" }}>
       <table className="w-full text-sm">
+        <caption className="sr-only">Last run of each sync job, times in IST</caption>
         <thead>
           <tr className="text-left text-xs" style={{ color: "var(--mf-muted)" }}>
-            <th className={cell}>Job</th>
-            <th className={cell}>Last run</th>
-            <th className={cell}>Took</th>
-            <th className={cell}>Result</th>
+            <th scope="col" className={cell}>Job</th>
+            <th scope="col" className={cell}>Last run (IST)</th>
+            <th scope="col" className={cell}>Took</th>
+            <th scope="col" className={cell}>Result</th>
           </tr>
         </thead>
         <tbody>
@@ -120,10 +142,17 @@ function SyncHistoryTable({ job }: { job: SyncJobStatus }) {
                     <span style={{ color: "var(--mf-muted)" }}>Not run yet</span>
                   )}
                 </td>
-                <td className={`${cell} whitespace-nowrap`}>{running ? whenText(job.started_at) : r ? durationText(r.elapsed_seconds) : ""}</td>
+                {/* Elapsed time while running: this column is a duration, and it used to show
+                    the start time here instead. */}
+                <td className={`${cell} whitespace-nowrap`}>{running ? runningForText(job.started_at, now) : r ? durationText(r.elapsed_seconds) : ""}</td>
                 <td className={cell} style={{ minWidth: 260 }}>
                   {running ? (
-                    <span className="text-xs">{job.step || "Starting"}…</span>
+                    <span className="text-xs">
+                      {job.step || "Starting"}…
+                      {stalledText(job.step_started_at, now) && (
+                        <span style={{ color: "var(--mf-warning)" }}> ({stalledText(job.step_started_at, now)})</span>
+                      )}
+                    </span>
                   ) : r ? (
                     <span className="text-xs" style={{ color: r.ok ? "var(--mf-fg)" : "var(--mf-danger)" }}>
                       {r.ok ? "" : "Failed: "}
@@ -152,10 +181,29 @@ function RefreshStepList({ steps }: { steps: RefreshStep[] }) {
             <StatusPill label={s.ok ? "OK" : "Problem"} level={s.ok ? "success" : "danger"} />
           </span>
           <span className="flex-none font-semibold" style={{ width: 200 }}>{s.name}</span>
-          <span className="flex-1" style={{ color: s.ok ? "var(--mf-muted)" : "var(--mf-danger)", minWidth: 220 }}>{s.text}</span>
+          <span className="flex-1" style={{ color: s.ok ? "var(--mf-muted)" : "var(--mf-danger)", minWidth: 220 }}>
+            {s.text}
+            {s.newer && <span style={{ color: "var(--mf-muted)" }}> (from the newer {runLabel(s.newer)})</span>}
+          </span>
         </li>
       ))}
     </ul>
+  );
+}
+
+/** One NAV or TER line under "Last run". When a later NAV/TER sync has replaced the step,
+ *  its outcome leads, and what the refresh itself reported follows, muted. */
+function RefreshResultLine({ label, step, failColor }: { label: string; step: RefreshStep; failColor: string }) {
+  return (
+    <li style={{ color: step.ok ? "var(--mf-success)" : failColor }}>
+      {label}
+      {step.newer ? `, from the newer ${runLabel(step.newer)}` : ""}: {step.text}
+      {step.newer && step.own && (
+        <div style={{ color: "var(--mf-muted)" }}>
+          This refresh&apos;s own {label} step: {step.own}
+        </div>
+      )}
+    </li>
   );
 }
 
@@ -270,8 +318,8 @@ function DataAuditPanel() {
           <p className="mt-1 text-xs" style={{ color: "var(--mf-muted)" }}>
             Row-level checks that name the specific rows which contradict themselves or break a hard rule. Errors must be zero; warnings need a look.
             {audit && !audit.empty && audit.run_at &&
-              ` Last run ${new Date(audit.run_at).toLocaleString("en-IN", { day: "2-digit", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit" })}` +
-                ` (${audit.trigger}), ${audit.checks.length} checks in ${((audit.elapsed_ms ?? 0) / 1000).toFixed(1)}s.`}
+              ` Last run ${formatDateTimeIst(audit.run_at)} (${triggerText(audit.trigger)}),` +
+                ` ${audit.checks.length} checks in ${((audit.elapsed_ms ?? 0) / 1000).toFixed(1)}s.`}
           </p>
         </div>
         <button
@@ -325,10 +373,17 @@ function DataAuditPanel() {
 
 export default function DataManagementPage() {
   const queryClient = useQueryClient();
-  const { data: status, isFetching } = useQuery({
+  const {
+    data: status,
+    isError: statusFailed,
+    error: statusError,
+    refetch: refetchStatus,
+    dataUpdatedAt: statusUpdatedAt,
+  } = useQuery({
     queryKey: ["admin-status"],
     queryFn: getAdminStatus,
-    refetchInterval: 5000,
+    // Every 5s while something is writing, so progress moves; every 30s otherwise.
+    refetchInterval: (query) => (anythingRunning(query.state.data) ? 5000 : 30_000),
   });
   const invalidate = () => queryClient.invalidateQueries({ queryKey: ["admin-status"] });
 
@@ -359,14 +414,18 @@ export default function DataManagementPage() {
     enabled: backfillStartYear >= EARLIEST_BACKFILL_YEAR && backfillStartYear <= new Date().getFullYear(),
   });
 
-  const fullRefreshMut = useMutation({ mutationFn: runFullRefresh, onSuccess: invalidate });
-  const dailySyncMut = useMutation({ mutationFn: triggerDailySync, onSuccess: invalidate });
-  const terSyncMut = useMutation({ mutationFn: triggerTerSync, onSuccess: invalidate });
-  const recomputeMut = useMutation({ mutationFn: recomputeSummary, onSuccess: invalidate });
-  const startTerBackfillMut = useMutation({ mutationFn: (n: number) => startTerBackfill(n), onSuccess: invalidate });
-  const stopTerBackfillMut = useMutation({ mutationFn: stopTerBackfill, onSuccess: invalidate });
-  const startHistBackfillMut = useMutation({ mutationFn: (v: { year: number; max?: number; resume?: boolean }) => startHistoricalBackfill(v.year, v.max, v.resume ?? true), onSuccess: invalidate });
-  const stopHistBackfillMut = useMutation({ mutationFn: stopHistoricalBackfill, onSuccess: invalidate });
+  // onSettled, not onSuccess: after a 409 ("already running") the status was not re-read, so
+  // the button stayed enabled and the error stayed up until the 30s poll caught up.
+  const fullRefreshMut = useMutation({ mutationFn: runFullRefresh, onSettled: invalidate });
+  const dailySyncMut = useMutation({ mutationFn: triggerDailySync, onSettled: invalidate });
+  const terSyncMut = useMutation({ mutationFn: triggerTerSync, onSettled: invalidate });
+  const recomputeMut = useMutation({ mutationFn: recomputeSummary, onSettled: invalidate });
+  // The Start buttons below are also disabled while their request is in flight: the backend
+  // now refuses a second start, but a double-click should not even send one.
+  const startTerBackfillMut = useMutation({ mutationFn: (n: number) => startTerBackfill(n), onSettled: invalidate });
+  const stopTerBackfillMut = useMutation({ mutationFn: stopTerBackfill, onSettled: invalidate });
+  const startHistBackfillMut = useMutation({ mutationFn: (v: { year: number; max?: number; resume?: boolean }) => startHistoricalBackfill(v.year, v.max, v.resume ?? true), onSettled: invalidate });
+  const stopHistBackfillMut = useMutation({ mutationFn: stopHistoricalBackfill, onSettled: invalidate });
 
   const stats = status?.stats;
   // Every sync -- nightly, catch-up or a button here -- runs as one tracked job at a time.
@@ -374,29 +433,65 @@ export default function DataManagementPage() {
   const lastFull = job?.last.full ?? null;
   const busy = !!job?.is_running;
   const busyText = busy ? `${job?.label} (${triggerText(job?.trigger)}) is running` : "";
+  // A "... is already running" error is about a run that has since ended. Cleared when the
+  // work does, instead of staying under a button that works again.
+  const anyRunning = anythingRunning(status);
+  const wasRunning = useRef(anyRunning);
+  useEffect(() => {
+    if (wasRunning.current && !anyRunning) {
+      for (const m of [fullRefreshMut, dailySyncMut, terSyncMut, startTerBackfillMut, startHistBackfillMut]) {
+        if (m.isError) m.reset();
+      }
+    }
+    wasRunning.current = anyRunning;
+  });
   // The refresh ends by auditing the data it just wrote; re-read the stored audit and the
   // checks when one finishes rather than polling for them.
   const refreshFinishedAt = lastFull?.finished_at;
   useEffect(() => {
     if (!refreshFinishedAt) return;
     queryClient.invalidateQueries({ queryKey: ["data-audit"] });
-    queryClient.invalidateQueries({ queryKey: ["verification"] });
     queryClient.invalidateQueries({ queryKey: ["data-quality"] });
   }, [refreshFinishedAt, queryClient]);
   const cov = status?.cost_coverage;
   const live = status?.live_coverage;
-  const steps = refreshSteps(lastFull?.result);
-  const stepProblems = steps.filter((s) => !s.ok && s.name !== "Data audit").length;
+  // With every job's last run, so a NAV or TER sync that finished after the refresh shows
+  // its outcome in place of the refresh's own, now out-of-date, one.
+  const steps = refreshSteps(lastFull?.result, job?.last);
+  const navStep = steps.find((s) => s.key === "nav");
+  const terStep = steps.find((s) => s.key === "ter");
+  // The run counts as a success once its NAVs land, so a failed repair step was invisible
+  // on this tab: the 09 Nov refresh's split repair timed out under an all-green summary.
+  const failedRepairs = steps.filter((s) => (s.key === "restatement" || s.key === "splits" || s.key === "rebuild") && !s.ok);
+  const stepProblems = steps.filter((s) => !s.ok && s.key !== "audit").length;
+  // The refresh failed on its NAVs, but a later NAV sync or catch-up has since brought them in.
+  const navCaughtUp = !!lastFull && !lastFull.ok && !!navStep?.newer && navStep.ok;
+  // How each backfill's last run ended -- "completed" only when it did.
+  const navEnd = backfillEndBanner("nav", status?.backfill_status);
+  const terEnd = backfillEndBanner("ter", status?.ter_backfill_status);
   // The same query DataAuditPanel reads, so the at-a-glance card and the panel agree.
   const { data: audit } = useQuery({ queryKey: ["data-audit"], queryFn: getLatestAudit });
   const auditFailing = audit && !audit.empty ? (audit.summary?.errors ?? 0) + (audit.summary?.check_failures ?? 0) : 0;
-  // For "next run in 3 h"; a minute's resolution is plenty.
+  // For "next run in 3 h" and a running job's elapsed time; 15s resolution is plenty.
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
-    const t = setInterval(() => setNow(Date.now()), 60_000);
+    const t = setInterval(() => setNow(Date.now()), 15_000);
     return () => clearInterval(t);
   }, []);
-  const nextRun = nextScheduledRun(now);
+  // The server's clock, not the browser's: job times are server epochs and the schedule runs
+  // on the server's clock, so elapsed times and "next run in" are measured against it.
+  const serverOffsetMs = serverClockOffsetMs(status?.server_time, statusUpdatedAt);
+  const serverNow = now + serverOffsetMs;
+  const skewText = clockSkewText(serverOffsetMs);
+  const nextRun = nextScheduledRun(serverNow);
+  // A job step, or a backfill, that has not moved for STALL_MINUTES.
+  const jobStalled = job?.is_running ? stalledText(job.step_started_at, serverNow) : "";
+  const navBackfillStalled = status?.backfill_status.is_running
+    ? stalledText(status.backfill_status.last_progress_at ?? status.backfill_status.started_at, serverNow)
+    : "";
+  const terBackfillStalled = status?.ter_backfill_status.is_running
+    ? stalledText(status.ter_backfill_status.last_progress_at ?? status.ter_backfill_status.started_at, serverNow)
+    : "";
   // Asked of the backend, like NAV's chunk count, rather than estimated here. The estimate
   // this replaces was wrong twice over: a stray constant made "since 2026" read as 18
   // months for a nine-month span, and it ignored AMFI's 2018 floor, so "since 2015"
@@ -407,11 +502,41 @@ export default function DataManagementPage() {
   // returns no progress block until the next /status call after init_db() runs.
   const completedChunks = status?.backfill_progress?.completed_chunks ?? 0;
   const { data: meta } = useQuery({ queryKey: ["meta-status"], queryFn: getMetaStatus });
-  const { data: quality } = useQuery({ queryKey: ["data-quality"], queryFn: getDataQuality });
-  const { data: verification } = useQuery({ queryKey: ["verification"], queryFn: getVerification });
+  // Only the Sync & Backfill tab shows it, and it costs about a second of database time, so
+  // it is not fetched for the Overview. The /verify reconciliation (six seconds, two scans of
+  // all NAV history) is no longer fetched at all: its only warning was the NAV lag, which
+  // the NAV card below now states from the cheap staleness figures.
+  const { data: quality } = useQuery({ queryKey: ["data-quality"], queryFn: getDataQuality, enabled: activeTab === "sync" });
+
+  // The token is a secret: it is never written back into the input once stored, only
+  // reported as present. autoComplete="off" keeps password managers from saving it.
   const [adminTokenInput, setAdminTokenInput] = useState("");
+  const [tokenStored, setTokenStored] = useState(false);
+  useEffect(() => setTokenStored(!!getAdminToken()), []);
+  const storeToken = () => {
+    const token = adminTokenInput.trim();
+    if (!token) return;
+    setAdminToken(token);
+    setAdminTokenInput("");
+    setTokenStored(true);
+  };
+  const forgetToken = () => {
+    clearAdminToken();
+    setTokenStored(false);
+  };
   const authRequired = meta?.flags?.admin_auth_required === true;
   const tokenConfigured = meta?.flags?.admin_token_configured === true;
+
+  // NAV freshness, stated per trading day rather than by the newest date stored: the ~100
+  // liquid and overnight funds publish every calendar day, so the newest stored date reads
+  // "current" on a Sunday whether or not the other funds' Friday NAVs ever arrived.
+  const staleness = status?.staleness;
+  const navExpected = live?.nav_expected_date ?? staleness?.expected_date ?? null;
+  const navCurrent = live?.nav_current ?? null;
+  const navShare = navCurrent != null && live ? navCurrent / Math.max(1, live.live_schemes) : null;
+  const navLagDays = staleness?.is_stale && staleness.current_max_date && staleness.expected_date
+    ? daysBetween(staleness.current_max_date, staleness.expected_date)
+    : 0;
 
   return (
     <AppShell>
@@ -423,64 +548,145 @@ export default function DataManagementPage() {
         </div>
       )}
       {authRequired && (
-        <div className="mt-3 flex items-end gap-2">
+        <form
+          className="mt-3 flex flex-wrap items-end gap-2"
+          onSubmit={(e) => {
+            e.preventDefault();
+            storeToken();
+          }}
+        >
           <label className="flex flex-col gap-1 text-xs font-medium" style={{ color: "var(--mf-muted)" }}>
-            Admin token (session only)
+            Admin token (kept for this browser tab only)
             <input
               type="password"
-              value={adminTokenInput || getAdminToken() || ""}
+              autoComplete="off"
+              spellCheck={false}
+              value={adminTokenInput}
+              placeholder={tokenStored ? "Stored -- paste a new one to replace it" : "Paste ADMIN_TOKEN"}
               onChange={(e) => setAdminTokenInput(e.target.value)}
               className="rounded-lg border px-2 py-1.5 text-sm"
-              style={{ borderColor: "var(--mf-border)", background: "var(--mf-card-bg)", color: "var(--mf-fg)" }}
+              style={{ borderColor: "var(--mf-border)", background: "var(--mf-card-bg)", color: "var(--mf-fg)", minWidth: 260 }}
             />
           </label>
           <button
-            type="button"
-            className="rounded-lg px-3 py-2 text-xs font-semibold"
+            type="submit"
+            disabled={!adminTokenInput.trim()}
+            className="rounded-lg px-3 py-2 text-xs font-semibold disabled:opacity-50"
             style={{ background: "var(--mf-accent)", color: "white" }}
-            onClick={() => setAdminToken(adminTokenInput)}
           >
             Store token
           </button>
-        </div>
+          {tokenStored && (
+            <button
+              type="button"
+              onClick={forgetToken}
+              className="rounded-lg px-3 py-2 text-xs font-semibold"
+              style={{ background: "var(--mf-card-bg)", color: "var(--mf-fg)", border: "1px solid var(--mf-border)" }}
+            >
+              Forget token
+            </button>
+          )}
+          <span role="status" className="self-center text-xs" style={{ color: tokenStored ? "var(--mf-success)" : "var(--mf-muted)" }}>
+            {tokenStored ? "Token stored for this tab." : "No token stored: sync and backfill buttons will be refused."}
+          </span>
+        </form>
       )}
 
-      <div className="mt-6 flex flex-wrap gap-1.5 border-b pb-2" style={{ borderColor: "var(--mf-border)" }}>
-        {TABS.map((t) => (
-          <button
-            key={t}
-            type="button"
-            onClick={() => setActiveTab(t)}
-            className="rounded-full px-3 py-1.5 text-xs font-semibold"
-            style={{ background: activeTab === t ? "var(--mf-accent-bg)" : "transparent", color: activeTab === t ? "var(--mf-accent)" : "var(--mf-fg)" }}
-          >
-            {TAB_LABELS[t]}
-          </button>
-        ))}
-        {isFetching && (
-          <span className="ml-auto self-center text-xs" style={{ color: "var(--mf-muted)" }}>
-            Refreshing...
+      {/* WAI-ARIA tabs: arrow keys move between them, and only the selected one is in the
+          Tab order, so a keyboard user reaches the panel without stepping through all four. */}
+      <div className="mt-6 flex flex-wrap items-center gap-1.5 border-b pb-2" style={{ borderColor: "var(--mf-border)" }}>
+        <div role="tablist" aria-label="Data Management sections" className="flex flex-wrap gap-1.5">
+          {TABS.map((t, i) => (
+            <button
+              key={t}
+              id={`dm-tab-${t}`}
+              type="button"
+              role="tab"
+              aria-selected={activeTab === t}
+              aria-controls={`dm-panel-${t}`}
+              tabIndex={activeTab === t ? 0 : -1}
+              onClick={() => setActiveTab(t)}
+              onKeyDown={(e) => {
+                if (e.key !== "ArrowRight" && e.key !== "ArrowLeft") return;
+                e.preventDefault();
+                const next = TABS[(i + (e.key === "ArrowRight" ? 1 : TABS.length - 1)) % TABS.length];
+                setActiveTab(next);
+                document.getElementById(`dm-tab-${next}`)?.focus();
+              }}
+              className="rounded-full px-3 py-1.5 text-xs font-semibold"
+              style={{ background: activeTab === t ? "var(--mf-accent-bg)" : "transparent", color: activeTab === t ? "var(--mf-accent)" : "var(--mf-fg)" }}
+            >
+              {TAB_LABELS[t]}
+            </button>
+          ))}
+        </div>
+        {/* When the figures below were read, not a flicker on every poll. */}
+        {statusUpdatedAt > 0 && (
+          <span className="ml-auto text-xs" style={{ color: "var(--mf-muted)" }}>
+            Status as of {formatDateTimeIst(statusUpdatedAt / 1000, { seconds: true })}
           </span>
         )}
       </div>
 
-      {job?.is_running && (
+      {statusFailed && (
+        <div className="mt-4" role="alert">
+          <Banner level="danger">
+            <b>Could not load the sync status</b>: {adminErrorText(statusError)}.{" "}
+            {status
+              ? `The figures below are from the last successful load, ${formatDateTimeIst(statusUpdatedAt / 1000, { seconds: true })}, and may be out of date.`
+              : "Nothing below can be shown until it loads."}{" "}
+            <button type="button" onClick={() => refetchStatus()} className="font-semibold underline">
+              Retry now
+            </button>
+          </Banner>
+        </div>
+      )}
+      {!status && !statusFailed && (
+        <p className="mt-4 text-sm" role="status" style={{ color: "var(--mf-muted)" }}>
+          Loading sync status…
+        </p>
+      )}
+
+      {skewText && (
         <div className="mt-4">
-          <Banner level="info">
-            <b>{job.label}</b> is running ({triggerText(job.trigger)}), started {whenText(job.started_at)} · {job.step || "Starting"}… It runs in the
-            background; you can leave this page. Other syncs wait until it finishes.
+          <Banner level="warning">{skewText}</Banner>
+        </div>
+      )}
+
+      {job?.is_running && (
+        <div className="mt-4" role="status" aria-live="polite">
+          <Banner level={jobStalled ? "warning" : "info"}>
+            <b>{job.label}</b> is running ({triggerText(job.trigger)}), started {whenText(job.started_at)} ({runningForText(job.started_at, serverNow)}) ·{" "}
+            {job.step || "Starting"}… {jobStalled
+              ? `This step has made ${jobStalled}: it may be waiting on AMFI or on another writer (a backfill), and every AMFI download now gives up within minutes. If it stays stuck, restart the backend (scripts\\dev.ps1 backend -Force).`
+              : "It runs in the background; you can leave this page. Other syncs wait until it finishes."}
           </Banner>
         </div>
       )}
 
       {activeTab === "overview" && status && stats && cov && live && job && (
-        <div className="mt-4">
+        <div className="mt-4" role="tabpanel" id="dm-panel-overview" aria-labelledby="dm-tab-overview">
           <h3 className="text-base font-bold">At a glance</h3>
           <div className="mt-3 grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
-            {status.staleness.is_stale ? (
-              <StatCard title="NAV data" value="Sync pending" sub={`Have ${formatDate(status.staleness.current_max_date ?? "")}, AMFI has ${formatDate(status.staleness.expected_date ?? "")}`} tone="warn" />
+            {staleness?.is_stale ? (
+              <StatCard
+                title="NAV data"
+                value={navLagDays > 0 ? `${navLagDays} day${navLagDays === 1 ? "" : "s"} behind` : "Sync pending"}
+                sub={`Newest stored ${formatDate(staleness.current_max_date)}; latest trading day ${formatDate(staleness.expected_date)}`}
+                tone="warn"
+              />
             ) : (
-              <StatCard title="NAV data" value="Up to date" sub={`Through ${status.staleness.current_max_date ? formatDate(status.staleness.current_max_date) : "-"}, AMFI's latest`} tone="pos" />
+              <StatCard
+                title="NAV data"
+                value={navShare != null ? `${(navShare * 100).toFixed(1)}% current` : "Up to date"}
+                sub={
+                  navShare != null && navCurrent != null
+                    ? `${navCurrent.toLocaleString("en-IN")} of ${live.live_schemes.toLocaleString("en-IN")} live schemes have the ${formatDate(navExpected)} NAV (latest trading day)`
+                    : `Latest trading day ${formatDate(navExpected)}`
+                }
+                // Short of 95%, something more than the odd weekly-NAV scheme is missing a day.
+                tone={navShare == null || navShare >= 0.95 ? "pos" : "warn"}
+              />
             )}
             <StatCard
               title="Last full refresh"
@@ -488,13 +694,15 @@ export default function DataManagementPage() {
               sub={
                 !lastFull
                   ? "Runs nightly at 00:05 IST"
-                  : !lastFull.ok
-                    ? `Failed (${triggerText(lastFull.trigger)}), see Sync history`
-                    : stepProblems
-                      ? `${stepProblems} step${stepProblems === 1 ? "" : "s"} had a problem, see below`
-                      : `${triggerText(lastFull.trigger)} · took ${durationText(lastFull.elapsed_seconds)}`
+                  : navCaughtUp
+                    ? `Failed (${triggerText(lastFull.trigger)}); NAVs have since been caught up, see below`
+                    : !lastFull.ok
+                      ? `Failed (${triggerText(lastFull.trigger)}), see Sync history`
+                      : stepProblems
+                        ? `${stepProblems} step${stepProblems === 1 ? "" : "s"} need${stepProblems === 1 ? "s" : ""} attention, see below`
+                        : `${triggerText(lastFull.trigger)} · took ${durationText(lastFull.elapsed_seconds)}`
               }
-              tone={!lastFull ? "" : !lastFull.ok ? "neg" : stepProblems ? "warn" : "pos"}
+              tone={!lastFull ? "" : navCaughtUp ? "warn" : !lastFull.ok ? "neg" : stepProblems ? "warn" : "pos"}
             />
             <StatCard
               title="Data audit"
@@ -514,7 +722,7 @@ export default function DataManagementPage() {
           </div>
           <p className="mt-3 text-xs" style={{ color: status.enable_sync_daemon ? "var(--mf-muted)" : "var(--mf-danger)" }}>
             {status.enable_sync_daemon
-              ? `Background sync is on. Next: ${nextRun.label} at ${new Date(nextRun.at * 1000).toLocaleTimeString("en-IN", { hour: "2-digit", minute: "2-digit", timeZone: "Asia/Kolkata" })} IST (${untilText(nextRun.at, now)}). An hourly check catches up any run that was missed.`
+              ? `Background sync is on. Next: ${nextRun.label} at ${new Date(nextRun.at * 1000).toLocaleTimeString("en-IN", { hour: "2-digit", minute: "2-digit", timeZone: "Asia/Kolkata" })} IST (${untilText(nextRun.at, serverNow)}). An hourly check catches up any run that was missed.`
               : "Background sync is off (ENABLE_SYNC_DAEMON), so the data only changes when you sync from the Sync & Backfill tab."}
           </p>
 
@@ -569,17 +777,6 @@ export default function DataManagementPage() {
               />
             )}
           </div>
-          {/* Info findings restate the cards above; only warnings add something. */}
-          {verification && verification.findings.some((f) => f.level === "warning") && (
-            <div className="mt-3 flex flex-col gap-2">
-              {verification.findings
-                .filter((f) => f.level === "warning")
-                .map((f, i) => (
-                  <Banner key={i} level="warning">{f.text}</Banner>
-                ))}
-            </div>
-          )}
-
           <DataAuditPanel />
 
           <h3 className="mt-8 text-base font-bold border-t pt-4" style={{ borderColor: "var(--mf-border)" }}>
@@ -588,7 +785,7 @@ export default function DataManagementPage() {
           <p className="mt-1 text-xs" style={{ color: "var(--mf-muted)" }}>
             Each job&apos;s last run, whether scheduled, started by you or caught up after a missed run. Kept in the database, so it survives restarts.
           </p>
-          <SyncHistoryTable job={job} />
+          <SyncHistoryTable job={job} now={serverNow} />
           {lastFull && steps.length > 0 && (
             <div className="mt-4">
               <div className="text-sm font-semibold">
@@ -604,7 +801,7 @@ export default function DataManagementPage() {
       )}
 
       {activeTab === "sync" && status && (
-        <div className="mt-4">
+        <div className="mt-4" role="tabpanel" id="dm-panel-sync" aria-labelledby="dm-tab-sync">
           <div className="filter-box">
             <div className="text-sm font-semibold">Full refresh (recommended)</div>
             <p className="mt-1 text-xs" style={{ color: "var(--mf-muted)" }}>
@@ -632,8 +829,8 @@ export default function DataManagementPage() {
                   {lastFull.result?.filled ? ` · filled ${lastFull.result.filled.toLocaleString("en-IN")} NAVs for missed days` : ""}
                 </div>
                 <ul className="mt-1 flex flex-col gap-1">
-                  {lastFull.result?.nav ? (
-                    <li style={{ color: lastFull.result.nav.ok ? "var(--mf-success)" : "var(--mf-danger)" }}>NAV: {lastFull.result.nav.message}</li>
+                  {navStep ? (
+                    <RefreshResultLine label="NAV" step={navStep} failColor="var(--mf-danger)" />
                   ) : (
                     <li style={{ color: lastFull.ok ? "var(--mf-success)" : "var(--mf-danger)" }}>{lastFull.message}</li>
                   )}
@@ -641,13 +838,19 @@ export default function DataManagementPage() {
                     <li style={{ color: "var(--mf-muted)" }}>
                       Plans:{" "}
                       {lastFull.result.resolve.ok
-                        ? `${lastFull.result.resolve.resolved?.toLocaleString("en-IN")} schemes identified, ${lastFull.result.resolve.plan_changed} plan(s) corrected, ${lastFull.result.resolve.option_changed} option(s) filled`
+                        ? `${lastFull.result.resolve.resolved?.toLocaleString("en-IN") ?? "-"} schemes' plans confirmed from AMFI's Direct/Regular NAVs, ${lastFull.result.resolve.plan_changed ?? "-"} plan(s) corrected, ${lastFull.result.resolve.option_changed ?? "-"} option(s) filled` +
+                          (lastFull.result.resolve.plan_conflicts
+                            ? `, ${lastFull.result.resolve.plan_conflicts} left as AMFI states them though the NAVs disagree`
+                            : "")
                         : lastFull.result.resolve.reason}
                     </li>
                   )}
-                  {lastFull.result?.ter && (
-                    <li style={{ color: lastFull.result.ter.ok ? "var(--mf-success)" : "var(--mf-warning)" }}>TER: {lastFull.result.ter.message}</li>
-                  )}
+                  {terStep && <RefreshResultLine label="TER" step={terStep} failColor="var(--mf-warning)" />}
+                  {failedRepairs.map((s) => (
+                    <li key={s.key} style={{ color: "var(--mf-danger)" }}>
+                      {s.name} failed: {s.text}
+                    </li>
+                  ))}
                 </ul>
               </div>
             )}
@@ -741,6 +944,14 @@ export default function DataManagementPage() {
                   </>
                 )}
               </Banner>
+              {terBackfillStalled && (
+                <div className="mt-2">
+                  <Banner level="warning">
+                    The TER backfill has made {terBackfillStalled}. A month waits for the nightly TER fetch to finish with AMFI&apos;s
+                    portal, and each page now gives up within minutes.
+                  </Banner>
+                </div>
+              )}
               {status.ter_backfill_status.last_error && <div className="mt-2"><Banner level="warning">Note: {status.ter_backfill_status.last_error}</Banner></div>}
               <button
                 type="button"
@@ -754,10 +965,10 @@ export default function DataManagementPage() {
             </div>
           ) : (
             <div className="mt-3 flex flex-wrap gap-2">
-              {status.ter_backfill_status.finished_at && <Banner level="info">TER backfill session completed at {epochToStr(status.ter_backfill_status.finished_at)}.</Banner>}
+              {terEnd && <Banner level={terEnd.level}>{terEnd.text}</Banner>}
               <button
                 type="button"
-                disabled={busy}
+                disabled={busy || startTerBackfillMut.isPending}
                 title={busy ? busyText : undefined}
                 onClick={() => startTerBackfillMut.mutate(12)}
                 className="rounded-lg px-4 py-2 text-sm font-semibold disabled:opacity-50"
@@ -780,7 +991,7 @@ export default function DataManagementPage() {
                 />
                 <button
                   type="button"
-                  disabled={!terMonths || busy}
+                  disabled={!terMonths || busy || startTerBackfillMut.isPending}
                   title={busy ? busyText : undefined}
                   onClick={() => startTerBackfillMut.mutate(terMonths)}
                   className="rounded-lg px-4 py-2 text-sm font-semibold disabled:opacity-50"
@@ -825,6 +1036,14 @@ export default function DataManagementPage() {
                   </>
                 )}
               </Banner>
+              {navBackfillStalled && (
+                <div className="mt-2">
+                  <Banner level="warning">
+                    The backfill has made {navBackfillStalled}. It may be waiting for another writer (a sync, or a split scan of up to
+                    15 minutes) or for AMFI, whose downloads now give up within minutes.
+                  </Banner>
+                </div>
+              )}
               {status.backfill_status.last_error && <div className="mt-2"><Banner level="warning">Note: {status.backfill_status.last_error}</Banner></div>}
               <button
                 type="button"
@@ -838,20 +1057,19 @@ export default function DataManagementPage() {
             </div>
           ) : (
             <div className="mt-3 flex flex-wrap gap-2">
-              {status.backfill_status.finished_at && (
-                <Banner level="info">
-                  Backfill session completed at {epochToStr(status.backfill_status.finished_at)}! Ingested {status.backfill_status.records_added.toLocaleString("en-IN")} historical NAV records.
-                </Banner>
-              )}
+              {navEnd && <Banner level={navEnd.level}>{navEnd.text}</Banner>}
               <button
                 type="button"
-                disabled={busy}
+                disabled={busy || startHistBackfillMut.isPending}
                 title={busy ? busyText : undefined}
-                onClick={() => startHistBackfillMut.mutate({ year: 2025, max: 4 })}
+                // Five chunks, not four: chunks are fixed 89-day ranges now (so checkpoints match
+                // from one day to the next), and the newest one only runs up to today -- four
+                // would cover as little as 268 days.
+                onClick={() => startHistBackfillMut.mutate({ year: new Date().getFullYear() - 1, max: 5 })}
                 className="rounded-lg px-4 py-2 text-sm font-semibold disabled:opacity-50"
                 style={{ background: "var(--mf-card-bg)", color: "var(--mf-fg)", border: "1px solid var(--mf-border)" }}
               >
-                Backfill Past 1 Year (4 Quarters)
+                Backfill Past Year (5 Chunks)
               </button>
               <div className="flex items-center gap-2 rounded-lg border px-2 py-1" style={{ borderColor: "var(--mf-border)" }}>
                 <label className="text-xs font-medium" style={{ color: "var(--mf-muted)" }}>
@@ -868,7 +1086,7 @@ export default function DataManagementPage() {
                 />
                 <button
                   type="button"
-                  disabled={!chunkCountData || busy}
+                  disabled={!chunkCountData || busy || startHistBackfillMut.isPending}
                   title={busy ? busyText : undefined}
                   onClick={() => startHistBackfillMut.mutate({ year: backfillStartYear })}
                   className="rounded-lg px-4 py-2 text-sm font-semibold disabled:opacity-50"
@@ -888,12 +1106,13 @@ export default function DataManagementPage() {
                     onClick={() => {
                       if (window.confirm(
                         `Forget all ${completedChunks} completed checkpoints and re-download every date range since ${backfillStartYear} from scratch?\n\n` +
-                        "Only needed if you believe AMFI has restated past NAVs -- a normal backfill already corrects any changed value it finds."
+                        "Only needed if you believe AMFI has restated past NAVs. Re-downloading applies small corrections (up to 2%) " +
+                        "and fills missing days; it never overwrites a NAV that was adjusted for a unit split."
                       )) {
                         startHistBackfillMut.mutate({ year: backfillStartYear, resume: false });
                       }
                     }}
-                    disabled={busy}
+                    disabled={busy || startHistBackfillMut.isPending}
                     title={busy ? busyText : undefined}
                     className="mt-2 rounded-lg px-3 py-1.5 text-xs font-semibold disabled:opacity-50"
                     style={{ background: "var(--mf-card-bg)", color: "var(--mf-fg)", border: "1px solid var(--mf-border)" }}
@@ -910,7 +1129,7 @@ export default function DataManagementPage() {
       )}
 
       {activeTab === "monitor" && (
-        <div className="mt-4">
+        <div className="mt-4" role="tabpanel" id="dm-panel-monitor" aria-labelledby="dm-tab-monitor">
           <div className="flex items-center justify-between">
             <h3 className="text-base font-bold">Live Activity Log</h3>
             <StatusPill label={logConnected ? "Live" : "Connecting..."} level={logConnected ? "success" : "neutral"} />
@@ -988,7 +1207,7 @@ export default function DataManagementPage() {
       )}
 
       {activeTab === "reference" && status && stats && (
-        <div className="mt-4">
+        <div className="mt-4" role="tabpanel" id="dm-panel-reference" aria-labelledby="dm-tab-reference">
           <h3 className="text-base font-bold">Database Storage</h3>
           <div className="mt-2 grid grid-cols-2 gap-4 md:grid-cols-4">
             <StatCard title="Database Storage Size" value={`${stats.file_size_mb} MB`} />

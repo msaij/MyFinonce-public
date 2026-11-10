@@ -130,11 +130,15 @@ def peer_ranking(positions: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         if not r or r["peers"] < MIN_PEERS:
             continue
         if r["percentile"] <= BOTTOM_QUARTILE:
+            # The group it was ranked in: its SEBI category, or for an index fund the index it
+            # tracks ("Tracks Nifty 50"), for a sectoral fund its theme.
+            group = r.get("peer_group") or svc.sebi_category(p.get("category")) or "its category"
+            plan = f"{p['plan_type']}-plan " if p.get("plan_type") else ""
             out.append(_insight(
                 "bottom_quartile", "warning",
-                f"{p['display_name']} is in the bottom quarter of its category",
+                f"{p['display_name']} is in the bottom quarter of its peers",
                 f"Its {horizon} return of {r['value']:+.2f}% ranks at the {r['percentile']:.0f}th percentile among {r['peers']} active "
-                f"{p.get('plan_type') or ''} {svc.sebi_category(p.get('category')) or ''} schemes. One period says little about skill; worth a look, not a verdict.",
+                f"{plan}schemes in its peer group ({group}). One period says little about skill; worth a look, not a verdict.",
                 [p["scheme_code"]], percentile=r["percentile"], peers=r["peers"], horizon=horizon,
             ))
     return out

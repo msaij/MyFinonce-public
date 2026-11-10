@@ -81,9 +81,33 @@ export function formatInrShort(value: number | null | undefined): string {
   return `${sign}${inrWhole.format(abs)}`;
 }
 
+/** The zone every date in this app is about: NAV dates, AMFI's publication schedule and the
+ *  sync jobs all run on Indian market time. */
+export const MARKET_TIME_ZONE = "Asia/Kolkata";
+
+const DATE_ONLY = /^\d{4}-\d{2}-\d{2}$/;
+
+/** "08 Nov 2026". A date-only value ("2026-11-08", a NAV or as-of date) is a calendar date
+ *  and is shown as written: `new Date()` reads it as UTC midnight, so formatting it in the
+ *  browser's own zone showed the previous day anywhere west of UTC. A full timestamp is
+ *  shown as its date in IST. */
 export function formatDate(value: string | Date | null | undefined): string {
   if (!value) return "-";
   const d = typeof value === "string" ? new Date(value) : value;
   if (Number.isNaN(d.getTime())) return "-";
-  return d.toLocaleDateString("en-GB", { day: "2-digit", month: "short", year: "numeric" });
+  const timeZone = typeof value === "string" && DATE_ONLY.test(value) ? "UTC" : MARKET_TIME_ZONE;
+  return d.toLocaleDateString("en-GB", { day: "2-digit", month: "short", year: "numeric", timeZone });
+}
+
+/** "08 Nov 2026, 23:37 IST" for an epoch-seconds or ISO timestamp, always in IST and
+ *  labelled so: a time without its zone is ambiguous in an audit trail. */
+export function formatDateTimeIst(value: number | string | null | undefined, opts: { seconds?: boolean } = {}): string {
+  if (value === null || value === undefined || value === "") return "-";
+  const d = typeof value === "number" ? new Date(value * 1000) : new Date(value);
+  if (Number.isNaN(d.getTime())) return "-";
+  const text = d.toLocaleString("en-GB", {
+    day: "2-digit", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit",
+    ...(opts.seconds ? { second: "2-digit" } : {}), hour12: false, timeZone: MARKET_TIME_ZONE,
+  });
+  return `${text} IST`;
 }

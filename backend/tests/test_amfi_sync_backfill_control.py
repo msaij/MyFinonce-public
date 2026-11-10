@@ -98,18 +98,33 @@ class TestTerBackfillRowAccounting:
         amfi_sync._ter_backfill_worker(2, resume=True)
 
         assert amfi_sync.get_ter_backfill_status()["records_added"] == 3500
-        assert {m["unit"]: m["rows_written"] for m in marks} == per_month
+        # The current month is still gaining disclosures, so only the previous one is marked.
+        assert {m["unit"]: m["rows_written"] for m in marks} == {previous: 2500}
         assert all(m["state"] == "done" for m in marks)
+        assert amfi_sync.get_ter_backfill_status()["outcome"] == "completed"
 
     def test_a_month_that_wrote_nothing_is_still_checkpointed_at_zero(self, monkeypatch, marks):
         """A month AMFI has no disclosures for is legitimately empty; it must not be
         mistaken for an unwritten counter, and must not be retried forever."""
         monkeypatch.setattr(amfi_sync, "sync_official_ter",
                             lambda _trigger="manual", months=None, stats=None: (True, "ok"))
-        amfi_sync._ter_backfill_worker(1, resume=True)
+        amfi_sync._ter_backfill_worker(2, resume=True)
 
         assert amfi_sync.get_ter_backfill_status()["records_added"] == 0
-        assert marks and marks[0]["rows_written"] == 0 and marks[0]["state"] == "done"
+        assert len(marks) == 1 and marks[0]["rows_written"] == 0 and marks[0]["state"] == "done"
+
+    def test_a_month_missing_a_few_pages_is_retried_not_skipped(self, monkeypatch, marks):
+        """Under TER_INCOMPLETE_FRACTION a month counts as a success. Marked "done", resume
+        skipped it for good and its missing pages were never fetched."""
+        def fake_sync(_trigger="manual", months=None, stats=None):
+            stats.update({"rows_written": 900, "pages_failed": 2, "pages_total": 124})
+            return True, "Incomplete: 2 of 124 pages"
+
+        monkeypatch.setattr(amfi_sync, "sync_official_ter", fake_sync)
+        amfi_sync._ter_backfill_worker(2, resume=True)
+
+        assert [m["state"] for m in marks] == ["partial"]
+        assert amfi_sync.get_ter_backfill_status()["partial_months"] == 2
 
     def test_a_failed_month_is_not_marked_done(self, monkeypatch, marks):
         """completed_units() only skips 'done', so a rate-limited month has to stay 'failed'
@@ -119,3 +134,7 @@ class TestTerBackfillRowAccounting:
         amfi_sync._ter_backfill_worker(1, resume=True)
 
         assert marks and marks[0]["state"] == "failed"
+        # Said once the run is over, not only in a log line: it used to read "completed".
+        status = amfi_sync.get_ter_backfill_status()
+        assert status["outcome"] == "failed" and status["failed_months"] == 1
+        assert status["last_error"].endswith(": rate limited")

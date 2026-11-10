@@ -71,14 +71,31 @@ export interface CategoryLeader {
   category?: string;
 }
 
-/** Headline tiles for the date window, over the fair ranking pool (whole window, no IDCW). */
+/** How many funds rose and fell over the window (each fund once), and the median and mean fund. */
+export interface Breadth {
+  /** Null for the whole market. */
+  asset_class: string | null;
+  funds: number;
+  advancers: number;
+  decliners: number;
+  unchanged: number;
+  median_return: number | null;
+  mean_return: number | null;
+}
+
+/** Headline tiles for the date window, over the fair ranking pool (whole window, no IDCW).
+ *  Every count and median takes each fund once (its Direct plan, over all plans). */
 export interface PulseKpis {
+  /** The whole market, every asset class. */
   ranked_funds: number;
   advancers: number;
   decliners: number;
   unchanged: number;
   median_return: number | null;
   mean_return: number | null;
+  /** The class the breadth and median tiles lead with (Equity). */
+  headline: Breadth;
+  by_asset_class: Breadth[];
   top_alpha: CategoryLeader | null;
   leading_category: CategoryLeader | null;
   lagging_category: CategoryLeader | null;

@@ -16,7 +16,7 @@
                  test run. Waits until the new container answers, then prunes this
                  project's superseded images.
   backend        Restarts the API container (the code is bind-mounted; nothing to build).
-                 Refuses while a sync job is running -- a restart kills it mid-write --
+                 Refuses while a sync job or a backfill is running -- a restart kills it mid-write --
                  unless -Force. Waits for /api/health.
   backend-image  Rebuilds the API image. Only needed when backend/requirements.txt changes.
                  Same sync guard as `backend`.
@@ -56,7 +56,8 @@ function Invoke-Native([scriptblock]$block, [string]$what) {
 function Assert-NoSyncRunning {
   if ($Force) { return }
   try {
-    $job = (Invoke-RestMethod -TimeoutSec 5 http://127.0.0.1:8000/api/admin/status).sync_job
+    $status = Invoke-RestMethod -TimeoutSec 5 http://127.0.0.1:8000/api/admin/status
+    $job = $status.sync_job
   } catch {
     # A 4xx is the backend answering, but refusing the question (e.g. a misconfigured
     # request guard, backend/app/core/request_guard.py): it is up and may be mid-sync.
@@ -68,6 +69,16 @@ function Assert-NoSyncRunning {
   }
   if ($job.is_running) {
     throw "A '$($job.kind)' sync is running (step: $($job.step)). Restarting now would kill it mid-write. Wait for it, or pass -Force."
+  }
+  # The backfills are writers too, and run for hours. Killed mid-run, the NAV one also skips
+  # its closing split adjustment and summary rebuild until the next nightly refresh.
+  $nav = $status.backfill_status
+  if ($nav.is_running) {
+    throw "The historical NAV backfill is running (chunk $($nav.current_chunk_idx) of $($nav.total_chunks)). Stop it in Data Management (it halts after the current chunk and keeps its progress), or pass -Force."
+  }
+  $ter = $status.ter_backfill_status
+  if ($ter.is_running) {
+    throw "The TER backfill is running (month $($ter.current_month_idx) of $($ter.total_months)). Stop it in Data Management (it halts after the current month), or pass -Force."
   }
 }
 
@@ -151,7 +162,10 @@ switch ($Command) {
   "check" {
     Step "Frontend: type-check, lint, unit tests"
     $sw = [Diagnostics.Stopwatch]::StartNew()
-    Invoke-Native { docker build --target check frontend } "Frontend checks"
+    # cacheonly: run the checks without exporting an image. A plain build left an untagged
+    # ~1.2 GB image behind on every run (15 of them, ~18 GB, by 10 Nov 2026), and the check
+    # stage lacks the label Remove-StaleImages prunes by.
+    Invoke-Native { docker build --target check --output type=cacheonly frontend } "Frontend checks"
     Done "Frontend checks passed" $sw
     Step "Backend: pytest"
     $sw = [Diagnostics.Stopwatch]::StartNew()

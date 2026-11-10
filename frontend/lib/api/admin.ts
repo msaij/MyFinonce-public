@@ -42,9 +42,17 @@ export interface TerBackfillStatus {
   total_months: number;
   current_month_idx: number;
   current_month_str: string;
+  records_added?: number;
   last_error: string | null;
   started_at: number | null;
   finished_at: number | null;
+  /** How the last run ended: "completed" | "stopped" | "failed" | "aborted". */
+  outcome?: string | null;
+  failed_months?: number;
+  /** Months stored with a few pages missing; the next run fetches them again. */
+  partial_months?: number;
+  /** When the run last moved; a running backfill with no progress for long is shown as stalled. */
+  last_progress_at?: number | null;
 }
 
 export interface HistoricalBackfillStatus {
@@ -61,6 +69,13 @@ export interface HistoricalBackfillStatus {
   last_error: string | null;
   started_at: number | null;
   finished_at: number | null;
+  /** How the last run ended: "completed" | "stopped" | "failed" | "aborted". */
+  outcome?: string | null;
+  failed_chunks?: number;
+  /** Why the closing unit-split repair failed, when it did. */
+  splits_error?: string | null;
+  /** When the run last moved; a running backfill with no progress for long is shown as stalled. */
+  last_progress_at?: number | null;
 }
 
 /** Durable backfill progress, unlike HistoricalBackfillStatus, which only describes
@@ -83,6 +98,10 @@ export interface LiveCoverage {
   unknown_plan?: number;
   /** Live schemes with no confirmed Growth/IDCW option. */
   unknown_option?: number;
+  /** Live schemes holding a NAV for `nav_expected_date`, the latest trading day AMFI should
+   *  have published. Optional for the same version-skew reason as above. */
+  nav_current?: number | null;
+  nav_expected_date?: string | null;
 }
 
 export interface AdminStatus {
@@ -95,6 +114,8 @@ export interface AdminStatus {
   sync_job: SyncJobStatus;
   ter_backfill_status: TerBackfillStatus;
   backfill_status: HistoricalBackfillStatus;
+  /** The server's clock (epoch seconds) when it answered, to measure the browser's against. */
+  server_time?: number;
   backfill_progress: HistoricalBackfillProgress;
   ter_portal_url: string;
   enable_sync_daemon: boolean;
@@ -119,6 +140,8 @@ export interface FullRefreshResult {
     resolved?: number;
     plan_changed?: number;
     option_changed?: number;
+    /** Plans AMFI's file states that the NAVs contradict; left as stated. */
+    plan_conflicts?: number;
   };
 }
 
@@ -147,6 +170,8 @@ export interface SyncJobStatus {
   trigger: string | null;
   step: string;
   started_at: number | null;
+  /** When the current step began: a step running far longer than usual is shown as stalled. */
+  step_started_at?: number | null;
   last: Record<SyncJobKind, SyncJobRecord | null>;
 }
 

@@ -25,7 +25,7 @@ from fastapi.responses import JSONResponse
 from app.core.config import product_flags, settings
 from app.core.request_guard import APP_ORIGINS, RequestGuardMiddleware
 from app.core.serialize import sanitize_floats
-from app.routers import admin, backtest, holdings, leaders, meta, news, nse_ipo, overview, quant, schemes, screener
+from app.routers import admin, backtest, bullion, holdings, leaders, meta, news, nse_ipo, overview, quant, schemes, screener
 
 app = FastAPI(title="Indian Mutual Funds API", version="0.1.0")
 _access_log = logging.getLogger("access")
@@ -144,6 +144,7 @@ app.include_router(admin.router)
 app.include_router(holdings.router)
 app.include_router(nse_ipo.router)
 app.include_router(news.router)
+app.include_router(bullion.router)
 
 
 @app.on_event("startup")

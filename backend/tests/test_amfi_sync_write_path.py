@@ -94,6 +94,33 @@ def test_sync_daily_nav_replaces_navs_on_the_same_date_not_duplicates(db_con, mo
     assert navs[0][2] == pytest.approx(126.0)
 
 
+def test_sync_daily_nav_reports_what_it_stored_not_the_file_size(db_con, monkeypatch):
+    """The 00:05 refresh re-reads the file the 23:30 sync already stored. It used to report
+    "Successfully synced 14,441 NAV records" either way; a re-read must say nothing was new."""
+    monkeypatch.setattr(AmfiClient, "download_daily_report", lambda self: SAMPLE_NAV_TEXT_V1)
+    _, first = amfi_sync.sync_daily_nav("test")
+    assert first == ("Stored 2 new or corrected NAVs. AMFI's file listed 2 schemes, "
+                     "most dated 01 Feb 2025; the rest were already stored.")
+
+    _, again = amfi_sync.sync_daily_nav("test")
+    assert again == "No new NAVs: everything in AMFI's file (2 schemes, most dated 01 Feb 2025) was already stored."
+
+    monkeypatch.setattr(AmfiClient, "download_daily_report", lambda self: SAMPLE_NAV_TEXT_V2)
+    _, restated = amfi_sync.sync_daily_nav("test")
+    assert restated.startswith("Stored 2 new or corrected NAVs.")
+
+
+def test_daily_nav_message_names_the_date_most_of_the_file_carries():
+    """A third of AMFI's file is dormant schemes listed with years-old NAVs; the date shown
+    must be the one most rows carry, not the oldest or the newest."""
+    d = datetime.date
+    dates = [d(2026, 11, 6)] * 3 + [d(2008, 10, 2), d(2026, 11, 8)]
+    assert amfi_sync._daily_nav_message(5, 0, dates) == (
+        "No new NAVs: everything in AMFI's file (5 schemes, most dated 06 Nov 2026) was already stored.")
+    assert amfi_sync._daily_nav_message(0, 0, []) == (
+        "No new NAVs: everything in AMFI's file (0 schemes) was already stored.")
+
+
 def test_sync_daily_nav_updates_existing_scheme_metadata(db_con, monkeypatch):
     """The UPDATE...FROM -> correlated-subquery rewrite: re-syncing must update
     an existing scheme's metadata (e.g. a renamed fund), not just skip it."""

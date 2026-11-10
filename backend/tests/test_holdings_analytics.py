@@ -4,6 +4,7 @@ import datetime
 import functools
 import math
 
+import numpy as np
 import pandas as pd
 import pytest
 from fastapi.testclient import TestClient
@@ -194,6 +195,85 @@ def test_a_fund_still_to_publish_counts_its_own_latest_move_in_the_day_tile(clie
     rc = client.get(f"/api/holdings/portfolios/{pid}/recent-changes").json()
     assert rc["as_of"] == "2024-12-31" and rc["latest_nav_date"] == "2024-12-31"
     assert rc["awaiting_funds"] == 1 and 40 < rc["awaiting_value_pct"] < 60
+
+
+LIQUID, ARBITRAGE = "Debt Scheme - Liquid Fund", "Hybrid Scheme - Arbitrage Fund"
+
+
+def _seed_fund(code, name, category, days):
+    seed([(code, name, "Kappa MF", category, "Direct", "Growth")],
+         {code: [(day, 10.0 * 1.0002 ** i) for i, day in enumerate(days)]})
+
+
+def _every_day(start, end):
+    return [start + datetime.timedelta(days=i) for i in range((end - start).days + 1)]
+
+
+def test_over_a_weekend_the_windows_step_through_business_days_and_no_business_day_fund_is_pending(client):
+    """Liquid funds publish every calendar day, Sunday's NAV often by Saturday; arbitrage
+    funds only on business days. On a Sunday "the last 2 days" used to be the weekend (a
+    liquid accrual, nothing else), and the arbitrage fund was named as not having published
+    Sunday yet -- which it never will: its weekend arrives in Monday's NAV."""
+    _seed_fund(2001, "Kappa Liquid Fund - Direct Plan - Growth", LIQUID, _every_day(d(2024, 11, 1), d(2025, 1, 12)))
+    _seed_fund(2002, "Lambda Liquid Fund - Direct Plan - Growth", LIQUID, _every_day(d(2024, 11, 1), d(2025, 1, 11)))
+    _seed_fund(2003, "Mu Arbitrage Fund - Direct Plan - Growth", ARBITRAGE, list(business_days(d(2024, 11, 1), d(2025, 1, 10))))
+    pid = _pf(client)
+    units = {2001: 100, 2002: 100, 2003: 1000}
+    for code, n in units.items():
+        _add(client, portfolio_id=pid, scheme_code=code, txn_type="BUY", trade_date="2024-12-02", units=n)
+    rc = client.get(f"/api/holdings/portfolios/{pid}/recent-changes").json()
+
+    assert rc["as_of"] == "2025-01-12"
+    # Only the liquid fund still on Saturday is pending; the arbitrage fund is not late.
+    assert rc["awaiting_funds"] == 1
+    two = next(w for w in rc["windows"] if w["days"] == 2)
+    assert two["start"] == "2025-01-08"     # Wednesday's close: Thursday and Friday, plus the weekend
+    last = {2001: d(2025, 1, 12), 2002: d(2025, 1, 11), 2003: d(2025, 1, 10)}
+    expected = sum(n * (nav_on(c, last[c]) - nav_on(c, d(2025, 1, 8))) for c, n in units.items())
+    assert two["gain"] == pytest.approx(expected, abs=0.01)
+
+
+def test_a_view_of_daily_publishers_only_counts_weekdays(client):
+    _seed_fund(2001, "Kappa Liquid Fund - Direct Plan - Growth", LIQUID, _every_day(d(2024, 11, 1), d(2025, 1, 12)))
+    pid = _pf(client)
+    _add(client, portfolio_id=pid, scheme_code=2001, txn_type="BUY", trade_date="2024-12-02", units=100)
+    two = next(w for w in client.get(f"/api/holdings/portfolios/{pid}/recent-changes").json()["windows"] if w["days"] == 2)
+    assert two["start"] == "2025-01-08"
+
+
+@pytest.mark.parametrize("late", [False, True])
+def test_a_weekday_holiday_is_no_business_day_but_a_late_fund_is_pending(client, late):
+    """Liquid funds publish on a market holiday too. Wed 8 Jan and (unless the fund is
+    merely late) Tue 14 Jan are holidays here: the arbitrage fund skipped them. Whether the
+    newest date is a holiday or the fund is late is told by its category: if most
+    arbitrage funds have published Tuesday, this one is late."""
+    _seed_fund(2001, "Kappa Liquid Fund - Direct Plan - Growth", LIQUID, _every_day(d(2024, 11, 1), d(2025, 1, 14)))
+    _seed_fund(2003, "Mu Arbitrage Fund - Direct Plan - Growth", ARBITRAGE,
+               [day for day in business_days(d(2024, 11, 1), d(2025, 1, 13)) if day != d(2025, 1, 8)])
+    if late:
+        for code in (2004, 2005):
+            _seed_fund(code, f"Peer {code} Arbitrage Fund - Direct Plan - Growth", ARBITRAGE,
+                       [day for day in business_days(d(2024, 11, 1), d(2025, 1, 14)) if day != d(2025, 1, 8)])
+    pid = _pf(client)
+    for code in (2001, 2003):
+        _add(client, portfolio_id=pid, scheme_code=code, txn_type="BUY", trade_date="2024-12-02", units=100)
+    rc = client.get(f"/api/holdings/portfolios/{pid}/recent-changes").json()
+    windows = {w["days"]: w for w in rc["windows"]}
+
+    assert rc["as_of"] == "2025-01-14"
+    assert rc["awaiting_funds"] == (1 if late else 0)
+    assert windows[2]["start"] == ("2025-01-10" if late else "2025-01-09")
+    # Seven business days back skip the Wednesday holiday either way.
+    assert windows[7]["start"] == ("2025-01-02" if late else "2025-01-01")
+
+
+def test_one_odd_weekend_nav_does_not_make_a_fund_a_daily_publisher():
+    weekdays = list(business_days(d(2026, 10, 1), d(2026, 11, 6)))
+    odd_saturday = pd.Series(1.0, index=pd.DatetimeIndex(sorted(weekdays + [d(2026, 10, 31)])))
+    assert not ha._publishes_daily(odd_saturday)
+    # Some liquid funds reach AMFI with Sundays but never a Saturday.
+    sundays = [day for day in _every_day(d(2026, 10, 1), d(2026, 11, 8)) if day.weekday() == 6]
+    assert ha._publishes_daily(pd.Series(1.0, index=pd.DatetimeIndex(sorted(weekdays + sundays))))
 
 
 def test_peers_skip_the_days_a_fund_has_not_published_yet(monkeypatch):
@@ -485,10 +565,11 @@ def test_each_position_says_where_its_one_day_move_starts(client):
     assert prev[1004] == ("2024-12-27", "2024-12-30")
 
 
-def test_earning_now_is_the_last_30_days_annualised_for_cash_and_debt_funds_only(client):
-    """What the money earns at today's rates: the NAV is already net of fees, so its last
-    30 days of growth, annualised, is the rate. An equity fund's month scaled to a year is
-    noise, so it gets none and is left out of the portfolio rate."""
+def test_earning_now_is_the_last_30_days_annualised_for_a_fund_without_weekend_navs(client):
+    """What the money earns at today's rates: the NAV is already net of fees, so a fund
+    with no weekend NAVs to read its interest from is measured by its last 30 days of
+    growth, annualised. An equity fund's month scaled to a year is noise, so it gets none
+    and is left out of the portfolio rate."""
     pid = _pf(client)
     _add(client, portfolio_id=pid, scheme_code=1002, txn_type="BUY", trade_date="2024-06-03", units=100)
     _add(client, portfolio_id=pid, scheme_code=1001, txn_type="BUY", trade_date="2024-06-03", units=100)
@@ -499,7 +580,8 @@ def test_earning_now_is_the_last_30_days_annualised_for_cash_and_debt_funds_only
     start, end = d(2024, 11, 29), d(2024, 12, 31)
     rate = ((nav_on(1002, end) / nav_on(1002, start)) ** (365 / (end - start).days) - 1) * 100
     liquid = pos[1002]
-    assert liquid["earning_now_from"] == "2024-11-29"
+    assert liquid["earning_now_method"] == "trailing"
+    assert (liquid["earning_now_from"], liquid["earning_now_to"]) == ("2024-11-29", "2024-12-31")
     assert liquid["earning_now_pct"] == pytest.approx(rate, rel=1e-9)
     # A day's rupees are the fund's average day on today's value -- not rate / 365, which
     # is larger because the yearly rate compounds.
@@ -570,6 +652,143 @@ def test_earning_now_ignores_what_you_paid_so_a_loss_does_not_change_it(client):
     assert under_water["earning_now_pct"] == pytest.approx(rate, rel=1e-9)
     assert recent["earning_now_pct"] == pytest.approx(rate, rel=1e-9)
     assert under_water["earning_now_per_day"] < 0
+
+
+# A liquid fund's day of interest in these tests: 7.57% a year.
+INTEREST = 0.0002
+
+
+def _seed_daily_liquid(code, name, *, copy_weekends=False, misprint=None):
+    """A liquid fund publishing every calendar day. It earns INTEREST a day, and its
+    business days also carry a price move: -0.2% from 23 Dec 2024 on, as when money-market
+    yields jump. A weekend NAV keeps Friday's price, so its move is the interest alone.
+    With copy_weekends it re-prints Friday's NAV on the weekend instead, and Monday
+    catches up. `misprint` scales one day's NAV."""
+    navs, price, friday = [], 1.0, None
+    for i, day in enumerate(_every_day(d(2024, 6, 1), d(2024, 12, 31))):
+        if day.weekday() < 5:
+            price = 0.998 if day >= d(2024, 12, 23) else 1.0
+        nav = 3000.0 * (1 + INTEREST) ** i * price
+        if day.weekday() == 4:
+            friday = nav
+        if copy_weekends and day.weekday() >= 5 and friday is not None:
+            nav = friday
+        if misprint and day == misprint[0]:
+            nav *= misprint[1]
+        navs.append((day, nav))
+    seed([(code, name, "Daily MF", LIQUID, "Direct", "Growth")], {code: navs})
+
+
+def test_a_liquid_fund_earns_what_its_weekend_navs_accrue(client):
+    """No market is open on a weekend, so a weekend NAV's move is the fund's interest, with
+    no price move in it. A dip in money-market prices then reads as a lower rate in a 30-day
+    return, but leaves the weekend interest alone. That interest is today's rate, and one
+    misprinted weekend NAV does not move it."""
+    _seed_daily_liquid(2010, "Daily Liquid Fund - Direct Plan - Growth")
+    _seed_daily_liquid(2011, "Misprint Liquid Fund - Direct Plan - Growth", misprint=(d(2024, 12, 21), 0.97))
+    pid = _pf(client)
+    _add(client, portfolio_id=pid, scheme_code=2010, txn_type="BUY", trade_date="2024-06-03", units=100)
+    _add(client, portfolio_id=pid, scheme_code=2011, txn_type="BUY", trade_date="2024-06-03", units=100)
+    pos = {p["scheme_code"]: p for p in client.get(f"/api/holdings/portfolios/{pid}/summary").json()["positions"]}
+
+    rate = ((1 + INTEREST) ** 365 - 1) * 100
+    fund = pos[2010]
+    assert fund["earning_now_method"] == "accrual"
+    # The last 14 days to Tue 31 Dec: the weekends of 21-22 and 28-29 Dec.
+    assert (fund["earning_now_from"], fund["earning_now_to"]) == ("2024-12-21", "2024-12-29")
+    assert fund["earning_now_pct"] == pytest.approx(rate, rel=1e-3)
+    assert fund["earning_now_per_day"] == pytest.approx(fund["current_value"] * INTEREST, rel=1e-3)
+    end, start = d(2024, 12, 31), d(2024, 12, 1)
+    thirty_days = ((nav_on(2010, end) / nav_on(2010, start)) ** (365 / 30) - 1) * 100
+    assert rate - thirty_days > 2        # what the 30-day return would have shown
+    assert pos[2011]["earning_now_pct"] == pytest.approx(rate, rel=1e-3)
+    assert fund["earning_now_behind"] is None and pos[2011]["earning_now_behind"] is None
+
+
+def test_weekend_navs_copied_from_friday_fall_back_to_the_30_day_rate(client):
+    """Some AMCs print Friday's NAV again on Saturday and Sunday: a zero move with no
+    interest in it, and Monday's NAV holds the weekend's interest plus the market's move.
+    Such a fund is measured by its 30-day return. It is not flagged against a fund measured
+    by its weekend interest, which would compare a price dip against no price dip."""
+    _seed_daily_liquid(2010, "Daily Liquid Fund - Direct Plan - Growth")
+    _seed_daily_liquid(2012, "Copying Liquid Fund - Direct Plan - Growth", copy_weekends=True)
+    pid = _pf(client)
+    _add(client, portfolio_id=pid, scheme_code=2010, txn_type="BUY", trade_date="2024-06-03", units=100)
+    _add(client, portfolio_id=pid, scheme_code=2012, txn_type="BUY", trade_date="2024-06-03", units=100)
+    pos = {p["scheme_code"]: p for p in client.get(f"/api/holdings/portfolios/{pid}/summary").json()["positions"]}
+
+    copier = pos[2012]
+    end, start = d(2024, 12, 31), d(2024, 12, 1)
+    assert copier["earning_now_method"] == "trailing"
+    assert copier["earning_now_from"] == "2024-12-01"
+    assert copier["earning_now_pct"] == pytest.approx(
+        ((nav_on(2012, end) / nav_on(2012, start)) ** (365 / 30) - 1) * 100, rel=1e-9)
+    assert copier["earning_now_pct"] < pos[2010]["earning_now_pct"] - 0.25
+    assert copier["earning_now_behind"] is None
+
+
+def _arbitrage_navs(start, end, yearly_pct, swing=0.0, last_day=0.0):
+    """Business-day NAVs growing at yearly_pct, with a futures-price swing of +/-`swing`
+    that reverses the next day, and an extra move on the last day."""
+    daily = (1 + yearly_pct / 100) ** (1 / 365) - 1
+    days = list(business_days(start, end))
+    navs = []
+    for n, day in enumerate(days):
+        noise = swing * (-1) ** n + (last_day if day == days[-1] else 0.0)
+        navs.append((day, round(20.0 * (1 + daily) ** (day - start).days * (1 + noise), 4)))
+    return navs
+
+
+def _seed_arbitrage(code, name, navs):
+    seed([(code, name, f"Arb {code} MF", ARBITRAGE, "Direct", "Growth")], {code: navs})
+
+
+def test_an_arbitrage_fund_earns_the_trend_of_its_last_60_days_of_navs(client):
+    """An arbitrage fund's NAV swings with futures prices from one day to the next, and the
+    swings reverse. A return between two days carries the swing at each end: one day of
+    -0.3% moved a 30-day rate by ~3.4 points a year. A line fitted through all 60 days of
+    NAVs barely notices it. A fund younger than 60 days gets no rate rather than a noisy one."""
+    navs = _arbitrage_navs(d(2024, 1, 1), d(2024, 12, 31), 7.0, swing=0.0015, last_day=-0.003)
+    _seed_arbitrage(2020, "Swinging Arbitrage Fund - Direct Plan - Growth", navs)
+    _seed_arbitrage(2021, "New Arbitrage Fund - Direct Plan - Growth",
+                    _arbitrage_navs(d(2024, 11, 15), d(2024, 12, 31), 7.0))
+    pid = _pf(client)
+    _add(client, portfolio_id=pid, scheme_code=2020, txn_type="BUY", trade_date="2024-06-03", units=100)
+    _add(client, portfolio_id=pid, scheme_code=2021, txn_type="BUY", trade_date="2024-11-15", units=100)
+    pos = {p["scheme_code"]: p for p in client.get(f"/api/holdings/portfolios/{pid}/summary").json()["positions"]}
+
+    end = d(2024, 12, 31)
+    window = [(day, nav) for day, nav in navs if day >= end - datetime.timedelta(days=60)]
+    slope = np.polyfit([(day - end).days for day, _ in window], [math.log(nav) for _, nav in window], 1)[0]
+    fund = pos[2020]
+    assert fund["earning_now_method"] == "trend"
+    assert (fund["earning_now_from"], fund["earning_now_to"]) == (window[0][0].isoformat(), "2024-12-31")
+    assert fund["earning_now_pct"] == pytest.approx((math.exp(365 * slope) - 1) * 100, rel=1e-9)
+    assert fund["earning_now_per_day"] == pytest.approx(fund["current_value"] * math.expm1(slope), rel=1e-9)
+    assert abs(fund["earning_now_pct"] - 7.0) < 0.5
+    start = max(day for day, _ in navs if day <= end - datetime.timedelta(days=30))
+    thirty_days = ((nav_on(2020, end) / nav_on(2020, start)) ** (365 / (end - start).days) - 1) * 100
+    assert abs(thirty_days - 7.0) > 2.5   # what the 30-day return would have shown
+    assert pos[2021]["earning_now_pct"] is None and pos[2021]["earning_now_method"] is None
+
+
+def test_an_arbitrage_fund_is_flagged_only_when_it_trails_by_more_than_the_noise(client):
+    """Two arbitrage funds' 60-day trends differ by about half a point from noise alone, so
+    one is flagged only a full point behind another; liquid and other funds keep 0.25."""
+    start, end = d(2024, 1, 1), d(2024, 12, 31)
+    for code, pct in ((2030, 7.0), (2031, 6.4), (2032, 5.5)):
+        _seed_arbitrage(code, f"Arbitrage {code} Fund - Direct Plan - Growth", _arbitrage_navs(start, end, pct))
+    pid = _pf(client)
+    for code in (2030, 2031, 2032):
+        _add(client, portfolio_id=pid, scheme_code=code, txn_type="BUY", trade_date="2024-06-03", units=100)
+    pos = {p["scheme_code"]: p for p in client.get(f"/api/holdings/portfolios/{pid}/summary").json()["positions"]}
+
+    assert [round(pos[c]["earning_now_pct"], 2) for c in (2030, 2031, 2032)] == [7.0, 6.4, 5.5]
+    assert pos[2030]["earning_now_behind"] is None
+    assert pos[2031]["earning_now_behind"] is None              # 0.6 behind: within the noise
+    behind = pos[2032]["earning_now_behind"]
+    assert behind["than"] == pos[2030]["display_name"]
+    assert behind["pp"] == pytest.approx(1.5, abs=0.01)
 
 
 def test_a_portfolio_with_one_nav_day_reports_no_day_change(client):
@@ -727,13 +946,25 @@ def test_allocation_groups_and_concentration(client):
     ("Income/Debt Oriented Schemes - Liquid Fund", "Liquid Fund"),
     ("Debt Scheme - Liquid Fund", "Liquid Fund"),
     ("Liquid", "Liquid Fund"),
-    ("Income/Debt Oriented Schemes - Banking and PSU Debt Fund", "Banking and PSU Fund"),
-    ("Debt Scheme - Banking and PSU Fund", "Banking and PSU Fund"),
+    ("Income/Debt Oriented Schemes - Banking and PSU Debt Fund", "Banking and PSU Debt Fund"),
+    ("Debt Scheme - Banking and PSU Fund", "Banking and PSU Debt Fund"),
     ("Equity Scheme - Flexi Cap Fund", "Flexi Cap Fund"),
     ("Other Scheme - FoF Overseas", "FoF Overseas"),
     ("Fund of Funds - Overseas", "FoF Overseas"),
-    # Redefined by SEBI's 2017 recategorisation: kept, never guessed onto a modern name.
+    # One SEBI category under a different name in each of AMFI's two label families: AMFI's
+    # fund-performance feed files both under one sub-category with one benchmark index.
     ("Income/Debt Oriented Schemes - Short Term Fund", "Short Term Fund"),
+    ("Debt Scheme - Short Duration Fund", "Short Term Fund"),
+    ("Debt Scheme - Ultra Short Duration Fund", "Ultra Short Term Fund"),
+    ("Income/Debt Oriented Schemes - Ultra Short Term Fund", "Ultra Short Term Fund"),
+    ("Debt Scheme - Low Duration Fund", "Ultra Short to Short Term Fund"),
+    ("Debt Scheme - Medium Duration Fund", "Medium Term Fund"),
+    ("Debt Scheme - Medium to Long Duration Fund", "Medium to Long Term Fund"),
+    ("Debt Scheme - Long Duration Fund", "Long Term Fund"),
+    ("Debt Scheme - Dynamic Bond", "Dynamic Term Fund"),
+    ("Debt Scheme - Floater Fund", "Floating Interest Rates Fund"),
+    # Ultra short and low duration are two SEBI categories, not one.
+    ("Income/Debt Oriented Schemes - Ultra Short to Short Term Fund", "Ultra Short to Short Term Fund"),
     ("Income", "Income"),
     (None, None),
     ("  ", None),

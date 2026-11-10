@@ -9,6 +9,7 @@ now live in SCHEME_UPDATE, where a mistake is much quieter.
 """
 
 import datetime
+import threading
 
 import pytest
 
@@ -330,6 +331,81 @@ def test_merge_stops_between_batches_and_keeps_committed_rows(db_con, monkeypatc
 # --- durable resume --------------------------------------------------------
 
 
+@pytest.fixture(autouse=True)
+def _restore_backfill_state():
+    """BACKFILL_STATE is module-global; a test that runs the worker or sets should_stop
+    must not hand that state to whichever test runs next."""
+    saved = dict(amfi_sync.BACKFILL_STATE)
+    yield
+    amfi_sync.BACKFILL_STATE.clear()
+    amfi_sync.BACKFILL_STATE.update(saved)
+
+
+def _cells(n, year=2015):
+    """The `n` oldest chunks of the real backfill grid from `year`, oldest first. Tests use
+    real grid ranges because the progress count ignores keys that are off the grid."""
+    return sorted(amfi_sync.generate_backfill_chunks(year, today=datetime.date(year + 1, 6, 30)))[:n]
+
+
+def test_chunk_keys_stay_the_same_from_one_day_to_the_next():
+    """The grid used to be counted back from today, so every key moved by a day each day:
+    a backfill resumed on a later day matched none of its checkpoints and re-downloaded
+    everything (the live table held 97 'done' ranges for a 49-chunk span)."""
+    day1, day2 = datetime.date(2026, 9, 23), datetime.date(2026, 11, 8)
+    done_on_day1 = {amfi_sync._chunk_unit(f, t) for f, t in amfi_sync.generate_backfill_chunks(2015, today=day1)
+                    if amfi_sync._chunk_is_complete(t, day1)}
+    keys_on_day2 = {amfi_sync._chunk_unit(f, t) for f, t in amfi_sync.generate_backfill_chunks(2015, today=day2)}
+    assert len(done_on_day1) > 40
+    assert done_on_day1 <= keys_on_day2
+
+
+def test_the_start_year_does_not_change_a_chunks_key():
+    today = datetime.date(2026, 11, 8)
+    keys = lambda year: {amfi_sync._chunk_unit(f, t) for f, t in amfi_sync.generate_backfill_chunks(year, today=today)}
+    assert keys(2020) <= keys(2015)
+
+
+def test_chunks_tile_the_range_newest_first_without_gaps_or_overlaps():
+    today = datetime.date(2026, 11, 8)
+    chunks = amfi_sync.generate_backfill_chunks(2015, today=today)
+    assert chunks[0][1] == today
+    assert chunks[-1][0] <= datetime.date(2015, 1, 1)
+    for (newer_from, _), (_, older_to) in zip(chunks, chunks[1:]):
+        assert older_to == newer_from - datetime.timedelta(days=1)
+    # Inclusive ranges: at most 89 days, inside AMFI's 90-day limit per request.
+    assert all((t - f).days <= amfi_sync.BACKFILL_CHUNK_DAYS - 1 for f, t in chunks)
+    assert amfi_sync.generate_backfill_chunks(2027, today=today) == []
+
+
+def test_progress_ignores_checkpoints_written_on_the_old_moving_grid(db_con):
+    con = connection.get_connection()
+    try:
+        for unit in ("2015-01-01..2015-01-12", "2026-06-27..2026-09-23"):
+            bulk.checkpoint_mark(con, amfi_sync.BACKFILL_JOB, unit, "done")
+        bulk.checkpoint_mark(con, amfi_sync.BACKFILL_JOB, amfi_sync._chunk_unit(*_cells(1)[0]), "done")
+    finally:
+        con.close()
+    progress = amfi_sync.get_backfill_progress()
+    assert progress["completed_chunks"] == 1
+    assert progress["completed_units"] == [amfi_sync._chunk_unit(*_cells(1)[0])]
+
+
+def test_the_chunk_holding_today_is_ingested_but_never_checkpointed(db_con, monkeypatch):
+    """It is still gaining days. Checkpointed, the rest of its range would be skipped by
+    every later run, and the daily sync never fills an older day."""
+    monkeypatch.setattr(amfi_sync, "_now_ist", lambda: datetime.datetime(2026, 11, 8, 12, 0))
+    monkeypatch.setattr(db, "refresh_summary_table", lambda: None)
+    processed = []
+    monkeypatch.setattr(amfi_sync, "backfill_single_chunk",
+                        lambda f, t, **_: (processed.append((f, t)), (1, 5))[1])
+
+    amfi_sync._historical_backfill_worker(2026, 2)
+
+    newest, older = processed
+    assert newest[1] == datetime.date(2026, 11, 8)
+    assert amfi_sync.get_backfill_progress()["completed_units"] == [amfi_sync._chunk_unit(*older)]
+
+
 def test_chunk_unit_is_derived_from_the_date_range_not_the_list_position(db_con):
     """Checkpoint keys must stay valid when the chunk list is regenerated with a
     different start year or a later end date -- an index-based key would silently
@@ -341,11 +417,7 @@ def test_chunk_unit_is_derived_from_the_date_range_not_the_list_position(db_con)
 def test_backfill_skips_chunks_completed_in_a_previous_run(db_con, monkeypatch):
     """The whole point of the checkpoint table: a restarted backfill must not
     re-download an hour of work it already has."""
-    chunks = [
-        (datetime.date(2015, 1, 1), datetime.date(2015, 3, 30)),
-        (datetime.date(2015, 3, 31), datetime.date(2015, 6, 27)),
-        (datetime.date(2015, 6, 28), datetime.date(2015, 9, 24)),
-    ]
+    chunks = _cells(3)
     monkeypatch.setattr(amfi_sync, "generate_backfill_chunks", lambda start_year: chunks)
     monkeypatch.setattr(db, "refresh_summary_table", lambda: None)
 
@@ -358,7 +430,7 @@ def test_backfill_skips_chunks_completed_in_a_previous_run(db_con, monkeypatch):
 
     processed = []
     monkeypatch.setattr(amfi_sync, "backfill_single_chunk",
-                        lambda f, t: (processed.append((f, t)), (1, 5))[1])
+                        lambda f, t, **_: (processed.append((f, t)), (1, 5))[1])
 
     amfi_sync._historical_backfill_worker(2015, None)
 
@@ -367,10 +439,10 @@ def test_backfill_skips_chunks_completed_in_a_previous_run(db_con, monkeypatch):
 
 
 def test_backfill_checkpoints_each_chunk_it_completes(db_con, monkeypatch):
-    chunks = [(datetime.date(2015, 1, 1), datetime.date(2015, 3, 30))]
+    chunks = _cells(1)
     monkeypatch.setattr(amfi_sync, "generate_backfill_chunks", lambda start_year: chunks)
     monkeypatch.setattr(db, "refresh_summary_table", lambda: None)
-    monkeypatch.setattr(amfi_sync, "backfill_single_chunk", lambda f, t: (1, 5))
+    monkeypatch.setattr(amfi_sync, "backfill_single_chunk", lambda f, t, **_: (1, 5))
 
     amfi_sync._historical_backfill_worker(2015, None)
     assert amfi_sync.get_backfill_progress()["completed_chunks"] == 1
@@ -378,28 +450,89 @@ def test_backfill_checkpoints_each_chunk_it_completes(db_con, monkeypatch):
 
 def test_backfill_does_not_checkpoint_a_failed_chunk(db_con, monkeypatch):
     """A failed chunk must be retried next run, not skipped as though done."""
-    chunks = [(datetime.date(2015, 1, 1), datetime.date(2015, 3, 30))]
+    chunks = _cells(1)
     monkeypatch.setattr(amfi_sync, "generate_backfill_chunks", lambda start_year: chunks)
     monkeypatch.setattr(db, "refresh_summary_table", lambda: None)
 
-    def boom(f, t):
+    def boom(f, t, **_):
         raise RuntimeError("download failed")
 
     monkeypatch.setattr(amfi_sync, "backfill_single_chunk", boom)
     amfi_sync._historical_backfill_worker(2015, None)
 
     assert amfi_sync.get_backfill_progress()["completed_chunks"] == 0
-    assert "download failed" in amfi_sync.get_backfill_status()["last_error"]
+    status = amfi_sync.get_backfill_status()
+    assert "download failed" in status["last_error"]
+    # The page used to say "completed!" for a run whose every chunk failed.
+    assert (status["outcome"], status["failed_chunks"]) == ("failed", 1)
+
+
+def _stores(n):
+    """A chunk stub that reports `n` NAVs actually stored, through `stats` as the real one does."""
+    def chunk(f, t, stats=None, **_):
+        if stats is not None:
+            stats["nav_changed"] = n
+        return (1, 500)
+    return chunk
+
+
+def test_backfill_counts_rows_stored_not_rows_read(db_con, monkeypatch):
+    """Re-running over held history reported millions "ingested" while storing nothing. A run
+    that stores nothing also skips the closing full split scan (up to 15 minutes under the
+    write lock, with Start refused all the while)."""
+    chunks = _cells(2)
+    monkeypatch.setattr(amfi_sync, "generate_backfill_chunks", lambda start_year: chunks)
+    monkeypatch.setattr(db, "refresh_summary_table", lambda: None)
+    scans = []
+    monkeypatch.setattr(amfi_sync, "normalize_splits",
+                        lambda **kw: (scans.append(kw), {"ok": True, "recent_ok": True, "rows_adjusted": 0})[1])
+    monkeypatch.setattr(amfi_sync, "backfill_single_chunk", _stores(0))
+
+    amfi_sync._historical_backfill_worker(2015, None)
+    status = amfi_sync.get_backfill_status()
+    assert (status["records_added"], status["outcome"]) == (0, "completed")
+    assert status["last_progress_at"] is not None, "the page tells slow from stuck by it"
+    assert scans == []
+
+
+def test_a_failed_closing_split_repair_is_not_reported_as_completed(db_con, monkeypatch):
+    chunks = _cells(1)
+    monkeypatch.setattr(amfi_sync, "generate_backfill_chunks", lambda start_year: chunks)
+    monkeypatch.setattr(db, "refresh_summary_table", lambda: None)
+    monkeypatch.setattr(amfi_sync, "backfill_single_chunk", _stores(7))
+    monkeypatch.setattr(amfi_sync, "normalize_splits", lambda **kw: {
+        "ok": False, "recent_ok": True, "rows_adjusted": 0, "reason": "Full-history scan failed (timeout)"})
+
+    amfi_sync._historical_backfill_worker(2015, None)
+    status = amfi_sync.get_backfill_status()
+    assert status["records_added"] == 7
+    assert status["outcome"] == "failed" and "timeout" in status["splits_error"]
+
+
+def test_a_gap_fill_that_fails_is_reported_not_swallowed(monkeypatch):
+    """Once today's file lands, the newest stored date moves past the hole and nothing sees it
+    as stale again, so a failed range has to be said at the time."""
+    def chunk(f, t, stats=None, **_):
+        if f.month == 8:
+            raise RuntimeError("AMFI history report down")
+        stats["nav_changed"] = 4
+        return (1, 9)
+
+    monkeypatch.setattr(amfi_sync, "backfill_single_chunk", chunk)
+    filled, failed = amfi_sync._fill_missing_days(lambda _s: None, datetime.date(2026, 6, 1), datetime.date(2026, 9, 30))
+    assert (filled, failed) == (4, ["2026-08-29..2026-09-30"])
+    note = amfi_sync._fill_note(filled, failed)
+    assert "Filled 4 NAVs" in note and "Could not fill 2026-08-29..2026-09-30" in note
 
 
 def test_backfill_does_not_checkpoint_a_chunk_cut_short_by_a_stop(db_con, monkeypatch):
     """A stopped chunk committed a correct *prefix* of its rows. Marking it done
     would leave a permanent hole that no later run ever fills."""
-    chunks = [(datetime.date(2015, 1, 1), datetime.date(2015, 3, 30))]
+    chunks = _cells(1)
     monkeypatch.setattr(amfi_sync, "generate_backfill_chunks", lambda start_year: chunks)
     monkeypatch.setattr(db, "refresh_summary_table", lambda: None)
 
-    def stop_midway(f, t):
+    def stop_midway(f, t, **_):
         amfi_sync.stop_historical_backfill()
         return (1, 5)
 
@@ -407,6 +540,64 @@ def test_backfill_does_not_checkpoint_a_chunk_cut_short_by_a_stop(db_con, monkey
     amfi_sync._historical_backfill_worker(2015, None)
 
     assert amfi_sync.get_backfill_progress()["completed_chunks"] == 0
+    # Cleared once the run is over: nothing else may act on a Stop meant for this run.
+    assert amfi_sync.get_backfill_status()["should_stop"] is False
+    assert amfi_sync.get_backfill_status()["outcome"] == "stopped"
+
+
+def test_the_worker_passes_its_own_stop_check_to_each_chunk(db_con, monkeypatch):
+    chunks = _cells(1)
+    monkeypatch.setattr(amfi_sync, "generate_backfill_chunks", lambda start_year: chunks)
+    monkeypatch.setattr(db, "refresh_summary_table", lambda: None)
+    seen = {}
+
+    def chunk(f, t, should_stop=None, **_):
+        seen["before"] = should_stop()
+        amfi_sync.stop_historical_backfill()
+        seen["after"] = should_stop()
+        return (1, 5)
+
+    monkeypatch.setattr(amfi_sync, "backfill_single_chunk", chunk)
+    amfi_sync._historical_backfill_worker(2015, None)
+    assert seen == {"before": False, "after": True}
+
+
+def test_a_stop_left_over_from_a_backfill_does_not_empty_a_catch_up_fill(db_con, monkeypatch):
+    """The catch-up fills missed days through the same chunk path. It used to read the
+    backfill's stop flag, which stayed set after a Stop, so every later fill merged nothing
+    -- not one batch -- and still logged success."""
+    from tests.test_nav_restatement import _report
+
+    monkeypatch.setattr(bulk, "DEFAULT_BATCH_SIZE", 2)
+    days = [datetime.date(2026, 9, 1) + datetime.timedelta(days=i) for i in range(6)]
+    _with_payload(monkeypatch, _report([(500001, d, 100.0 + i) for i, d in enumerate(days)]))
+    amfi_sync.BACKFILL_STATE["should_stop"] = True
+
+    _, nav = amfi_sync.backfill_single_chunk(days[0], days[-1])
+
+    assert nav == 6
+    assert _fetch("SELECT COUNT(*) FROM nav_history WHERE scheme_code = 500001")[0][0] == 6
+
+
+def test_a_failing_final_rebuild_still_releases_the_run(db_con, monkeypatch):
+    """The closing summary rebuild ran unguarded, after the loop: one failure there left
+    is_running set for good, so every later Start answered 409 until a restart."""
+    # A run that stored rows: one that stored none skips the closing repair and rebuild.
+    chunks = _cells(1)
+    monkeypatch.setattr(amfi_sync, "generate_backfill_chunks", lambda start_year: chunks)
+    monkeypatch.setattr(amfi_sync, "backfill_single_chunk", _stores(3))
+    monkeypatch.setattr(amfi_sync, "normalize_splits", lambda **kw: {"ok": True, "recent_ok": True, "rows_adjusted": 0})
+
+    def rebuild_fails():
+        raise RuntimeError("rebuild failed")
+
+    monkeypatch.setattr(db, "refresh_summary_table", rebuild_fails)
+    amfi_sync._historical_backfill_worker(2015, None)
+
+    status = amfi_sync.get_backfill_status()
+    assert status["is_running"] is False
+    assert "rebuild failed" in status["last_error"]
+    assert status["finished_at"] is not None
 
 
 class _FakeAmfi:
@@ -439,7 +630,7 @@ def test_a_chunk_that_downloads_no_report_is_not_checkpointed_as_done(db_con, mo
     """AMFI serving its HTML form page (HTTP 200, parses to zero rows) must fail the
     chunk. Checkpointing it 'done' would make every later resume skip that range, so a
     whole backfill could report itself complete having ingested nothing."""
-    chunks = [(datetime.date(2015, 1, 1), datetime.date(2015, 3, 30))]
+    chunks = _cells(1)
     monkeypatch.setattr(amfi_sync, "generate_backfill_chunks", lambda start_year: chunks)
     monkeypatch.setattr(db, "refresh_summary_table", lambda: None)
     _with_payload(monkeypatch, AMFI_HTML_ERROR_PAGE)
@@ -453,7 +644,7 @@ def test_a_chunk_that_downloads_no_report_is_not_checkpointed_as_done(db_con, mo
 
 
 def test_an_empty_download_fails_the_chunk_rather_than_completing_it(db_con, monkeypatch):
-    chunks = [(datetime.date(2015, 1, 1), datetime.date(2015, 3, 30))]
+    chunks = _cells(1)
     monkeypatch.setattr(amfi_sync, "generate_backfill_chunks", lambda start_year: chunks)
     monkeypatch.setattr(db, "refresh_summary_table", lambda: None)
     _with_payload(monkeypatch, "")
@@ -465,7 +656,7 @@ def test_an_empty_download_fails_the_chunk_rather_than_completing_it(db_con, mon
 def test_a_valid_report_with_no_rows_still_completes_the_chunk(db_con, monkeypatch):
     """A date range older than AMFI's own history is genuinely done: it must be
     checkpointed, or every future run would re-download it forever."""
-    chunks = [(datetime.date(2001, 1, 1), datetime.date(2001, 3, 30))]
+    chunks = _cells(1, 2001)
     monkeypatch.setattr(amfi_sync, "generate_backfill_chunks", lambda start_year: chunks)
     monkeypatch.setattr(db, "refresh_summary_table", lambda: None)
     _with_payload(monkeypatch, AMFI_EMPTY_REPORT)
@@ -478,12 +669,18 @@ def test_a_valid_report_with_no_rows_still_completes_the_chunk(db_con, monkeypat
 def test_start_backfill_with_resume_false_clears_prior_progress(db_con, monkeypatch):
     con = connection.get_connection()
     try:
-        bulk.checkpoint_mark(con, amfi_sync.BACKFILL_JOB, "2015-01-01..2015-03-30", "done")
+        bulk.checkpoint_mark(con, amfi_sync.BACKFILL_JOB, amfi_sync._chunk_unit(*_cells(1)[0]), "done")
     finally:
         con.close()
     monkeypatch.setattr(amfi_sync, "generate_backfill_chunks", lambda start_year: [])
     monkeypatch.setattr(db, "refresh_summary_table", lambda: None)
 
+    assert amfi_sync.get_backfill_progress()["completed_chunks"] == 1
     assert amfi_sync.start_historical_backfill(2015, resume=False) is True
     # The clear happens synchronously, before the worker thread is started.
     assert amfi_sync.get_backfill_progress()["completed_chunks"] == 0
+    # Joined while this test's patches still hold: left running, the worker carried on into
+    # the next test's setup and deadlocked against its table reset.
+    for thread in threading.enumerate():
+        if thread.name == amfi_sync.BACKFILL_THREAD_NAME:
+            thread.join(timeout=60)

@@ -509,7 +509,7 @@ export function CompareTab({ codes, start, end, amount, onAmountChange }: Compar
           rows={peerRows}
           columns={[
             fundCol,
-            { key: "peer_group", label: "Peer Group", tooltip: "SEBI category - plan type the fund is ranked in; the asset class is added in brackets where the category holds more than one." },
+            { key: "peer_group", label: "Peer Group", tooltip: "The group and plan type the fund is ranked in: its SEBI category, or for an index fund or ETF the index it tracks, for a sectoral fund its theme, for a fund of funds the index, region or kind it holds. The asset class is added in brackets where the group holds more than one." },
             { key: "r1", label: "Fund 1Y %", format: "signed_pct", decimals: 4, tooltip: "The fund's trailing 1-year NAV return." },
             { key: "med1", label: "Peer Median 1Y %", format: "signed_pct", decimals: 4, tooltip: "Median trailing 1-year return of the peer group." },
             { key: "rank1", label: "1Y Rank", tooltip: "Rank within the peer group on 1-year return (1 = best), out of the peers that have a 1-year return.", render: (r) => (r.note ? "n/a (IDCW)" : rankText(r.rank1 as number | null, r.n1 as number | null)) },

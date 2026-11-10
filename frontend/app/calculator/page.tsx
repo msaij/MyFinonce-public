@@ -4,6 +4,7 @@ import { Fragment, Suspense, useMemo, useState } from "react";
 import { useSearchParams } from "next/navigation";
 
 import { AppShell } from "@/components/layout/AppShell";
+import { BullionTile } from "@/components/calculator/BullionTile";
 import { CALCULATORS } from "@/components/calculator/registry";
 import { UsdInrTile } from "@/components/calculator/UsdInrTile";
 import { useUrlSync } from "@/lib/hooks";
@@ -80,8 +81,10 @@ function CalculatorContent() {
             </Fragment>
           ))}
         </nav>
-        <div className="ml-auto">
+        <div className="ml-auto flex flex-wrap items-center gap-2">
           <UsdInrTile />
+          <BullionTile metal="gold" />
+          <BullionTile metal="silver" />
         </div>
       </div>
       <p className="mb-4 mt-2 text-sm" style={{ color: "var(--mf-muted)" }}>

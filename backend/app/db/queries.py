@@ -54,7 +54,7 @@ import pandas as pd
 import numpy as np
 import psycopg
 
-from app import costs_data
+from app import costs_data, peer_ranking
 from app.db.connection import (
     get_connection,
     WRITE_LOCK,
@@ -104,10 +104,21 @@ def _configure_parallel_planner(con, num_workers: int = 2) -> None:
     con.execute("SET min_parallel_table_scan_size = 0;")
     con.execute("SET parallel_tuple_cost = 0.0001;")
 
-def normalize_nav_splits() -> int:
-    """Serialized via WRITE_LOCK â€” see refresh_summary_table()."""
+#: Statement timeout for a full-history split scan. The pool's 60s default is for request
+#: queries; the full lag() pass over every NAV row ran right up against it and was cancelled
+#: on three nightly refreshes between 2026-11-03 and 2026-11-09, leaving any split from
+#: those days unadjusted until a later night happened to finish in time.
+FULL_SPLIT_SCAN_TIMEOUT = "15min"
+
+
+def normalize_nav_splits(since: Optional[datetime.date] = None) -> int:
+    """Serialized via WRITE_LOCK â€” see refresh_summary_table().
+
+    `since` limits detection to NAVs dated on or after it (an index range on nav_date, a
+    second or two); None scans all history under FULL_SPLIT_SCAN_TIMEOUT. Adjustment always
+    covers every earlier row of an affected scheme, whatever the scan window."""
     with WRITE_LOCK:
-        return _normalize_nav_splits_impl()
+        return _normalize_nav_splits_impl(since)
 
 def find_nav_split_events(con, since: Optional[datetime.date] = None) -> List[Dict[str, Any]]:
     """Unit-split / face-value-reset events still unadjusted in nav_history.
@@ -147,7 +158,7 @@ def find_nav_split_events(con, since: Optional[datetime.date] = None) -> List[Di
     return [{"scheme_code": int(r[0]), "nav_date": r[1], "ratio": float(r[2])} for r in rows]
 
 
-def _normalize_nav_splits_impl() -> int:
+def _normalize_nav_splits_impl(since: Optional[datetime.date] = None) -> int:
     """Detects unit-split/face-value-reset events in nav_history and back-adjusts every
     NAV before the split date by the split's own measured ratio, so the series is
     continuous for return calculations -- the same "split-adjusted price" convention
@@ -158,7 +169,11 @@ def _normalize_nav_splits_impl() -> int:
     Returns the number of NAV rows rewritten."""
     con = get_connection()
     try:
-        events = find_nav_split_events(con)
+        if since is None:
+            # Session-level, so it also covers the UPDATE below; the pool's reset (RESET ALL)
+            # restores the 60s default before the connection is lent out again.
+            con.execute(f"SET statement_timeout = '{FULL_SPLIT_SCAN_TIMEOUT}'")
+        events = find_nav_split_events(con, since)
         if not events:
             return 0
         scheme_codes = sorted({e["scheme_code"] for e in events})
@@ -734,8 +749,6 @@ def get_plans_list() -> List[str]:
 #: A house with one or two ranked schemes would otherwise top a performance ranking on noise --
 #: one lucky fund posting +40% in a year says nothing about the AMC.
 MIN_AMC_SCHEMES_FOR_RANKING = 5
-#: As MIN_PEERS_FOR_ALPHA below: a peer group smaller than this has no meaningful median.
-_MIN_PEERS = 5
 _HORIZONS = {"1d": "change_1d_pct", "7d": "return_7d_pct", "30d": "return_30d_pct",
              "90d": "return_90d_pct", "1y": "return_1y_pct"}
 
@@ -835,13 +848,8 @@ def _fund_aum() -> pd.DataFrame:
 
 
 def _peer_alpha(pool: pd.DataFrame, column: str) -> pd.Series:
-    """Each scheme's return minus the median of its peers: same asset class, SEBI category
-    and plan. NaN where the peer group is too small to have a meaningful median."""
-    plan = pool["plan_type"].fillna(UNSPECIFIED_FILTER)
-    grp = pool.groupby([pool["asset_class"], pool["peer_category"], plan])[column]
-    med = grp.transform("median")
-    n = grp.transform("count")
-    return (pool[column] - med).where(n >= _MIN_PEERS)
+    """Each scheme's return minus the median of its peers (see app.peer_ranking.peer_alpha)."""
+    return peer_ranking.peer_alpha(pool, column, pool["plan_type"].fillna(UNSPECIFIED_FILTER))
 
 
 @cached(ttl=600)
@@ -1818,9 +1826,8 @@ def get_gainers_losers(
 #: date to be ranked. Long enough for a weekend plus a market holiday (Diwali, Holi), short
 #: enough that a fund launched a week into a 30-day window does not compete on 23 days.
 LEADERS_EDGE_DAYS = 5
-#: Fewer peers than this and "the category median" is one or two other funds: an alpha or a
-#: quartile against them is noise, so neither is reported.
-MIN_PEERS_FOR_ALPHA = 5
+#: See app.peer_ranking.MIN_PEERS; kept under this name for callers that read it from here.
+MIN_PEERS_FOR_ALPHA = peer_ranking.MIN_PEERS
 
 
 def recent_days_for(start_date: datetime.date, end_date: datetime.date) -> int:
@@ -1957,11 +1964,12 @@ def get_advanced_leaders_dataframe(
     alpha (the gap to it), rank and quartile among peers, volatility, drawdown, win rate.
 
     What makes a fair ranking, and what this used to get wrong:
-      * Peers are the same asset class, the same SEBI category (AMFI's legacy label folded
-        in, see classification.sebi_category) and the same PLAN. Direct is compared with
-        Direct: a Regular plan trails its own Direct twin by the distributor commission,
-        which is a cost, not skill. "Index Funds" is split by asset class, because a Nifty 50
-        fund and a G-sec index fund share that SEBI category and nothing else.
+      * Peers are the same asset class, the same PEER GROUP and the same PLAN; the ranking
+        itself is app.peer_ranking.rank_against_peers. The peer group is the SEBI category
+        (AMFI's two label families folded together), made finer where the category is a
+        catch-all: index funds and ETFs by the index they track, sectoral funds by theme
+        (classification.peer_group). The frame's peer_category stays the SEBI category, for
+        the filters.
       * IDCW plans are left out (unless IDCW is what the filter asks for): a payout drops the
         NAV by exactly what it pays, so on NAV it reads as a loss and ranked them as laggards.
       * Only funds priced across the whole window are ranked.
@@ -1987,27 +1995,7 @@ def get_advanced_leaders_dataframe(
 
     df = ranked_pool
     df["plan_key"] = [_plan_key(p) for p in df["plan_type"]]
-    group = df.groupby(["asset_class", "peer_category", "plan_key"], dropna=False)["period_return_pct"]
-    df["peer_count"] = group.transform("count").astype(int)
-    df["cat_median_return"] = group.transform("median").round(4)
-    df["peer_rank"] = group.rank(ascending=False, method="min").astype(int)
-    thin = df["peer_count"] < MIN_PEERS_FOR_ALPHA
-    df["cat_alpha_pct"] = (df["period_return_pct"] - df["cat_median_return"]).round(4).where(~thin)
-    df.loc[thin, "cat_median_return"] = np.nan
-    # 1 = top quarter. From the rank, so ties share a quartile instead of being split by row order.
-    df["quartile"] = np.ceil(df["peer_rank"] * 4.0 / df["peer_count"]).clip(1, 4).where(~thin)
-    # Share of peers this fund beat: 100 = best of its group.
-    df["peer_percentile"] = (100.0 * (df["peer_count"] - df["peer_rank"]) / (df["peer_count"] - 1).clip(lower=1)).round(1).where(~thin)
-    # Risk judged the same way as return: against the fund's own peers. A liquid fund at 0.5%
-    # volatility is not "calm" next to a small-cap fund at 18% -- it is calm or not next to
-    # other liquid funds. Compared across the whole market, volatility just sorted funds by
-    # asset class (241 of 242 liquid funds came out "low risk").
-    vol_group = df.groupby(["asset_class", "peer_category", "plan_key"], dropna=False)["annualized_vol_pct"]
-    df["peer_median_vol"] = vol_group.transform("median").where(~thin).round(4)
-    df["vol_vs_peers_pct"] = ((df["annualized_vol_pct"] / df["peer_median_vol"].where(df["peer_median_vol"] > 0) - 1.0)
-                              * 100.0).round(2)
-    df["return_to_risk"] = np.where(df["annualized_vol_pct"] > 0.01,
-                                    (df["period_return_pct"] / df["annualized_vol_pct"]).round(4), np.nan)
+    df = peer_ranking.rank_against_peers(df)
 
     # The page's filters, applied after the medians so they never move them. The asset-class
     # filter takes the classes this page shows; the older SEBI broad buckets still work.
@@ -2562,7 +2550,10 @@ def _apply_latest_official_ter_impl(records: pd.DataFrame) -> Dict[str, Any]:
     return {"updated": len(updated)}
 
 
-def get_sync_meta_values(keys: List[str]) -> Dict[str, str]:
+def get_sync_meta_values(keys: List[str], strict: bool = False) -> Dict[str, str]:
+    """`strict=True` raises on a read error instead of answering {}. A scheduler deciding
+    "is this due?" must use it: {} reads as "never ran", which started a full refresh or a
+    15-minute split scan on the strength of one failed query."""
     if not keys:
         return {}
     con = get_connection()
@@ -2574,6 +2565,8 @@ def get_sync_meta_values(keys: List[str]) -> Dict[str, str]:
         ).fetchall()
         return {r[0]: r[1] for r in rows}
     except Exception:
+        if strict:
+            raise
         return {}
     finally:
         con.close()

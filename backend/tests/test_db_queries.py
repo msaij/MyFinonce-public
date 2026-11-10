@@ -727,6 +727,25 @@ def test_peers_are_the_same_category_and_plan_and_filters_never_move_alpha(db_co
     assert set(only_equity.index) == {8001, 8002, 8003, 8004, 8005, 111}
 
 
+def test_one_debt_category_under_amfis_two_names_is_one_peer_group(db_con):
+    """AMFI files Aditya Birla Sun Life Short Term Fund as "Debt Scheme - Short Duration Fund"
+    and Axis Short Term Fund as "Income/Debt Oriented Schemes - Short Term Fund": one SEBI
+    category (one AMFI sub-category, one benchmark). Ranked on the raw name, each half had its
+    own median, and a half with under 5 funds was not ranked at all."""
+    _seed_peer_group(8501, "Debt Scheme - Short Duration Fund", "Direct", [5, 6, 7])
+    _seed_peer_group(8511, "Income/Debt Oriented Schemes - Short Term Fund", "Direct", [8, 9])
+    db.refresh_summary_table()
+    cache.clear_all_caches()
+    df = db.get_advanced_leaders_dataframe(plan_type="Direct", start_date=datetime.date(2025, 1, 1),
+                                           end_date=GLOBAL_MAX).set_index("scheme_code")
+    group = df.loc[[8501, 8502, 8503, 8511, 8512]]
+    assert set(group["peer_category"]) == {"Short Term Fund"}
+    assert (group["peer_count"] == 5).all()
+    assert group["cat_median_return"].tolist() == pytest.approx([7.0] * 5, abs=1e-3)
+    assert df.loc[8512, "cat_alpha_pct"] == pytest.approx(2.0, abs=1e-3)
+    assert df.loc[8512, "peer_rank"] == 1 and df.loc[8501, "peer_rank"] == 5
+
+
 def test_idcw_payouts_and_late_launches_are_not_ranked(db_con):
     """An IDCW NAV falls by what it pays out -- on NAV that reads as a loss, so every payout
     made its plan a "laggard". A fund launched mid-window would compete on a shorter period."""

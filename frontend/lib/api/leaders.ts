@@ -23,9 +23,12 @@ export interface LeaderRow {
   max_drawdown_pct: number | null;
   /** The asset class the money is in (Equity, Debt, Cash & Liquid, ...). */
   asset_class: string;
-  /** SEBI category, AMFI's legacy label folded in. */
+  /** SEBI category, AMFI's two label families folded together. What the filters use. */
   peer_category: string;
-  /** Same asset class, category and plan, priced across the window. */
+  /** The group it is RANKED in: the SEBI category, or for index funds, ETFs, fund of funds
+   *  and sectoral funds a finer one ("Tracks Nifty 50", "Thematic: Technology"). */
+  peer_group: string | null;
+  /** Same asset class, peer group and plan, priced across the window. */
   peer_count: number;
   /** 1 = best return among its peers. */
   peer_rank: number;

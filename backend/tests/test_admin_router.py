@@ -56,6 +56,9 @@ class TestStatus:
             assert key in body
         assert body["stats"]["schemes_count"] == 2
         assert body["cost_coverage"]["total_schemes"] == 2
+        # The server's own clock, which the page measures the browser's against.
+        import time
+        assert abs(body["server_time"] - time.time()) < 60
 
 
 def _wait_for_job(client, timeout=10.0):

@@ -59,10 +59,62 @@ export function formatCrore(value: number | null | undefined): string {
 }
 
 /** "Liquid Fund (Cash & Liquid)" only where the category alone is ambiguous: "Index Funds"
- *  holds equity, debt, gold and overseas trackers, which rank as separate peer groups. */
-export function peerGroupLabel(category: string | null | undefined, assetClass: string | null | undefined, ambiguous: Set<string>): string {
+ *  holds equity, debt, gold and overseas trackers, which rank as separate peer groups.
+ *  `group` is the finer group the backend ranked the fund in (classification.peer_group):
+ *  "Tracks Nifty 50", "Thematic: Healthcare & Pharma". It names its own peers, so it is shown
+ *  as it is wherever it differs from the category. */
+export function peerGroupLabel(
+  category: string | null | undefined,
+  assetClass: string | null | undefined,
+  ambiguous: Set<string>,
+  group?: string | null,
+): string {
   const cat = category || "Uncategorised";
+  if (group && group !== cat) return group;
   return ambiguous.has(cat) && assetClass ? `${cat} (${assetClass})` : cat;
+}
+
+/** The Overview's tabs, in order, and the Funds tab's sub-tabs. */
+export const OVERVIEW_TABS = ["market", "categories", "leaders", "funds"] as const;
+export type OverviewTab = (typeof OVERVIEW_TABS)[number];
+export const FUNDS_SUB_TABS = ["alpha", "laggard", "quadrant", "abs", "houses"] as const;
+export type FundsSubTab = (typeof FUNDS_SUB_TABS)[number];
+
+/** Tab ids from before the Overview was regrouped into Market, Categories and Funds (Nov
+ *  2026), so old links and bookmarks still open the same panels. The quadrant was its own
+ *  tab; it is a sub-tab of Funds now. */
+const LEGACY_TABS: Record<string, { tab: OverviewTab; subTab?: FundsSubTab }> = {
+  pulse: { tab: "market" },
+  rotation: { tab: "categories" },
+  quadrant: { tab: "leaders", subTab: "quadrant" },
+};
+
+/** The tab and Funds sub-tab a URL asks for. An old tab id wins over a stale `subTab`: the
+ *  old page wrote `subTab` whichever tab was open, so "?tab=quadrant&subTab=laggard" meant
+ *  the quadrant. Anything unknown falls back to Market / Beat their peers. */
+export function resolveOverviewTab(tab: string | null | undefined, subTab: string | null | undefined): { tab: OverviewTab; subTab: FundsSubTab } {
+  const legacy = tab ? LEGACY_TABS[tab] : undefined;
+  return {
+    tab: legacy?.tab ?? pickOption(tab, OVERVIEW_TABS, "market"),
+    subTab: legacy?.subTab ?? pickOption(subTab, FUNDS_SUB_TABS, "alpha"),
+  };
+}
+
+/** Share of funds whose NAV rose, or null when nothing was ranked: 0 of 0 is not 0% breadth. */
+export function breadthPct(b: { funds: number; advancers: number } | null | undefined): number | null {
+  return b && b.funds > 0 ? (b.advancers / b.funds) * 100 : null;
+}
+
+/** "Hybrid 64% · Debt 97% · Cash & Liquid 100%": the share of funds up in each class but
+ *  `skip` (the class a tile already shows), in the order given. */
+export function classBreadthSummary(
+  rows: { asset_class: string | null; funds: number; advancers: number }[] | null | undefined,
+  skip?: string,
+): string {
+  return (rows ?? [])
+    .filter((r) => r.asset_class && r.asset_class !== skip && r.funds > 0)
+    .map((r) => `${r.asset_class} ${Math.round(breadthPct(r) ?? 0)}%`)
+    .join(" · ");
 }
 
 /** Categories that appear under more than one asset class. */

@@ -25,16 +25,34 @@ class OverviewStats(BaseModel):
     aum_as_of: Optional[datetime.date]
 
 
+class Breadth(BaseModel):
+    """How many funds rose and fell over the window, one row per fund, and the median and
+    mean fund's return. `asset_class` is None for the whole market."""
+
+    asset_class: Optional[str] = None
+    funds: int
+    advancers: int
+    decliners: int
+    unchanged: int
+    median_return: Optional[float]
+    mean_return: Optional[float]
+
+
 class PulseKpis(BaseModel):
     """Backs GET /api/overview/pulse-kpis: the page-wide headline tiles for the date window,
-    over the same fair pool the Leaders tab ranks (whole window, no IDCW payouts)."""
+    over the same fair pool the Leaders tab ranks (whole window, no IDCW payouts). Breadth
+    and medians count each fund once (services.market.one_row_per_fund)."""
 
+    #: The whole market, every asset class.
     ranked_funds: int
     advancers: int
     decliners: int
     unchanged: int
     median_return: Optional[float]
     mean_return: Optional[float]
+    #: The class the breadth and median tiles lead with (Equity), and every class.
+    headline: Breadth
+    by_asset_class: List[Breadth]
     top_alpha: Optional[Dict[str, Any]]
     leading_category: Optional[Dict[str, Any]]
     lagging_category: Optional[Dict[str, Any]]

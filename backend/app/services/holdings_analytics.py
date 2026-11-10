@@ -194,6 +194,44 @@ def _allotment_date(raw: Optional[pd.Series], trade_date: datetime.date, txn_nav
     return matches.index[-1] if len(matches) else day
 
 
+#: A fund with at least this many weekend NAVs in its last DAILY_PUBLISHER_LOOKBACK_DAYS
+#: publishes every calendar day, as liquid and overnight funds do. One is not enough: 14
+#: arbitrage funds put out a NAV for Saturday 31 Oct 2026.
+DAILY_PUBLISHER_MIN_WEEKEND_NAVS = 2
+DAILY_PUBLISHER_LOOKBACK_DAYS = 35
+
+
+def _publishes_daily(raw: Optional[pd.Series]) -> bool:
+    if raw is None or raw.empty:
+        return False
+    recent = raw.index[raw.index > raw.index.max() - pd.Timedelta(days=DAILY_PUBLISHER_LOOKBACK_DAYS)]
+    return int((recent.dayofweek >= 5).sum()) >= DAILY_PUBLISHER_MIN_WEEKEND_NAVS
+
+
+def _business_days(idx: pd.DatetimeIndex, raw_nav: Dict[int, pd.Series], biz_codes: List[int]) -> pd.DatetimeIndex:
+    """The index dates that are business days. Liquid funds publish every calendar day, so
+    the index (every date any held fund published) runs through weekends and holidays;
+    counting windows on this instead is what lets "the last 2 days" on a Sunday still mean
+    Thursday and Friday, with the weekend's accrual folded in.
+
+    Read off `biz_codes`, the funds that publish on business days only (sold ones too: their
+    NAVs still mark the days). A weekday after the last of their NAVs counts once their
+    category has reached it -- they are late, not on holiday. A view holding only funds
+    that publish daily has nothing to read them off: its business days are the weekdays."""
+    weekdays = idx[idx.dayofweek < 5]
+    on_biz = np.zeros(len(idx), dtype=bool)
+    for c in biz_codes:
+        if c in raw_nav:
+            on_biz |= idx.isin(raw_nav[c].index)
+    published = idx[on_biz]
+    if published.empty:
+        return weekdays
+    reached = hdb.category_reached_dates(biz_codes)
+    # Without the summary table to say, a weekday after their last NAV is presumed pending.
+    upto = pd.Timestamp(max(reached.values())) if reached else idx[-1]
+    return published.append(weekdays[(weekdays > published[-1]) & (weekdays <= upto)])
+
+
 def _asof_index(index: pd.DatetimeIndex, day: datetime.date) -> pd.Timestamp:
     """The NAV date a trade on `day` was allotted at: the last index date on or
     before it (weekend/holiday -> previous NAV, matching nav_on_or_before)."""
@@ -291,8 +329,14 @@ def _timeseries_cached(pid_key: str, ledger_v: int, data_v: int) -> Dict[str, An
     latest_by_code = nav_long.groupby("scheme_code")["nav_date"].max()
     newest = idx[-1]
     held_now = [c for c in codes if units_held[c].iloc[-1] > 0]
+    daily = {c for c in codes if _publishes_daily(raw_nav.get(c))}
+    business_days = _business_days(idx, raw_nav, [c for c in codes if c not in daily])
+    # Pending only for a day the fund publishes: any day for one that publishes daily, a
+    # business day for one that does not. An arbitrage fund is not late on a Sunday; its
+    # weekend arrives in Monday's NAV.
     awaiting = [c for c in held_now if c in latest_by_code
-                and newest - pd.Timedelta(days=PENDING_NAV_DAYS) <= latest_by_code[c] < newest]
+                and newest - pd.Timedelta(days=PENDING_NAV_DAYS) <= latest_by_code[c] < newest
+                and (c in daily or bool((business_days > latest_by_code[c]).any()))]
 
     # --- Daily return, sub-periods split at the cash flow ---------------------------
     #
@@ -400,6 +444,7 @@ def _timeseries_cached(pid_key: str, ledger_v: int, data_v: int) -> Dict[str, An
         "empty": False,
         "portfolio_ids": portfolio_ids,
         "index": idx,
+        "business_days": business_days,
         "value": value,
         "flows": pf_flow,
         "invested": pf_flow.cumsum(),
@@ -467,14 +512,16 @@ def _annualise(ret: Optional[float], start: pd.Timestamp, end: pd.Timestamp) -> 
     return (quant_analytics.calendar_day_cagr(ret, start, end) if (end - start).days >= 365 else ret) * 100.0
 
 
-#: Trailing windows for the Holdings tab's tiles, counted in NAV days rather than calendar
-#: days -- "the last 2 days" over a weekend would otherwise be two days in which nothing
-#: could possibly have changed.
+#: Trailing windows for the Holdings tab's tiles, counted in business days rather than
+#: calendar days -- "the last 2 days" over a weekend would otherwise be the weekend, in
+#: which only a liquid fund's accrual can move. Each window still runs to the newest NAV,
+#: so that accrual is in it, folded in after the last business day.
 RECENT_WINDOWS: Tuple[int, ...] = (2, 7, 10)
 
 
 def recent_changes(pid: str, windows: Tuple[int, ...] = RECENT_WINDOWS) -> Dict[str, Any]:
-    """How the holdings themselves moved over the last N NAV days, per window.
+    """How the holdings themselves moved since the close N business days back, to the
+    newest NAV, per window.
 
     Time-weighted, not the raw change in portfolio value: money paid in during the window
     would otherwise read as a gain. The rupee figure is the market gain on that basis --
@@ -484,15 +531,16 @@ def recent_changes(pid: str, windows: Tuple[int, ...] = RECENT_WINDOWS) -> Dict[
         return {"empty": True, "windows": []}
 
     idx: pd.DatetimeIndex = ts["index"]
+    business: pd.DatetimeIndex = ts["business_days"]
     level, bench = ts["twr"], ts["bench"]
     end = idx[-1]
     market_gain = _market_gain(ts)
 
     out = []
     for days in windows:
-        # N NAV days means N daily changes, so the window opens one row earlier.
-        available = len(idx) >= days + 1
-        start = idx[-(days + 1)] if available else idx[0]
+        # N business days means N daily changes, so the window opens one business day earlier.
+        available = len(business) >= days + 1
+        start = business[-(days + 1)] if available else idx[0]
         ret = _period_return(level, start, end) if available else None
         # The same window of the peer benchmark the Performance tab plots, so a tile can say
         # whether a move was the funds or just the market they sit in: +0.04% reads very
@@ -510,9 +558,9 @@ def recent_changes(pid: str, windows: Tuple[int, ...] = RECENT_WINDOWS) -> Dict[
             "gain": gain,
             "benchmark_change_pct": bench_ret * 100.0 if bench_ret is not None else None,
             "excess_pp": (ret - bench_ret) * 100.0 if (ret is not None and bench_ret is not None) else None,
-            "nav_days_held": max(len(idx) - 1, 0),
-            # NAV days, not calendar days: holidays make a date promise unkeepable.
-            "days_needed": 0 if available else days + 1 - len(idx),
+            "nav_days_held": max(len(business) - 1, 0),
+            # Business days, not a date: holidays make a date promise unkeepable.
+            "days_needed": 0 if available else days + 1 - len(business),
         })
     return {"empty": False, "as_of": end.strftime("%Y-%m-%d"), "benchmark_name": ts["bench_name"], "windows": out,
             **_pending_nav_info(ts)}

@@ -15,6 +15,7 @@ import {
   excessTone,
   formFromTransaction,
   EARNING_NOW_REFERENCE_PCT,
+  earningNowBasis,
   earningNowShade,
   formatMovePct,
   formatSignedInr,
@@ -35,6 +36,7 @@ import {
   sellNowBreakdown,
   xirrReason,
   canSaveDraft,
+  dayMoveSpan,
   dayTotals,
   needsNavConfirmation,
   sameAmount,
@@ -118,6 +120,19 @@ describe("earning now shaded around the 7% reference", () => {
     // Green arm: red channel falls as the rate rises further above 7%.
     const [ra] = rgb(earningNowShade(7.5)), [rb] = rgb(earningNowShade(9));
     expect(ra).toBeGreaterThan(rb);
+  });
+});
+
+describe("where an earning-now rate was read from", () => {
+  it("names the span and the way it was measured", () => {
+    const basis = (earning_now_method: "accrual" | "trend" | "trailing") =>
+      earningNowBasis({ earning_now_method, earning_now_from: "2026-10-31", earning_now_to: "2026-11-08" });
+    expect(basis("accrual")).toMatch(/^The interest in its weekend NAVs, 31 Oct 2026 to 08 Nov 2026, annualised\./);
+    expect(basis("trend")).toMatch(/^The trend of its NAV from 31 Oct 2026 to 08 Nov 2026, annualised/);
+    expect(basis("trailing")).toBe("NAV growth from 31 Oct 2026 to 08 Nov 2026, annualised.");
+  });
+  it("says nothing without a rate", () => {
+    expect(earningNowBasis({ earning_now_method: null, earning_now_from: null, earning_now_to: null })).toBeUndefined();
   });
 });
 
@@ -267,6 +282,16 @@ describe("the 1-day total", () => {
     expect(dayTotals(all, false)).toEqual({ day: 90, base: 150000, closedMoving: 1 });
     expect(dayTotals(all, true).closedMoving).toBe(0);
   });
+
+  it("names the dates its moves span when they are more than one day's", () => {
+    const p = (prev_nav_date: string, latest_date: string, day_base = 1000) => ({ prev_nav_date, latest_date, day_base });
+    // A Saturday: an arbitrage fund's Thu-Fri move beside liquid funds' Fri-Sun.
+    expect(dayMoveSpan([p("2026-11-05", "2026-11-06"), p("2026-11-06", "2026-11-08")])).toBe("5–8 Nov");
+    expect(dayMoveSpan([p("2026-10-30", "2026-11-02")])).toBe("30 Oct – 2 Nov");
+    // An ordinary day says nothing; a fund with no base (bought at the latest NAV) is not in the tile.
+    expect(dayMoveSpan([p("2026-11-04", "2026-11-05"), p("2026-11-01", "2026-11-05", 0)])).toBeNull();
+    expect(dayMoveSpan([])).toBeNull();
+  });
 });
 
 describe("the save gate and confirmations", () => {
@@ -404,9 +429,9 @@ describe("KPI comparison wording", () => {
     expect(xirrPendingText("no_solution", null)).not.toMatch(/Shows from/);
   });
 
-  it("counts down NAV days for a window that is not available yet", () => {
-    expect(windowPendingText(2)).toBe("Needs 2 more NAV days");
-    expect(windowPendingText(1)).toBe("Needs 1 more NAV day");
+  it("counts down business days for a window that is not available yet", () => {
+    expect(windowPendingText(2)).toBe("Needs 2 more business days");
+    expect(windowPendingText(1)).toBe("Needs 1 more business day");
   });
 
   it("names a month the same in every browser, September included", () => {

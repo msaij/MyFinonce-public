@@ -203,6 +203,27 @@ def test_upsert_update_where_skips_the_no_op_write(con):
     assert _nav(con) == [(1, "2025-01-01", 10.0), (2, "2025-01-01", 22.0)]
 
 
+def test_upsert_rows_changed_counts_only_real_writes(con):
+    """`rows_written` is the payload size; `rows_changed` must be what Postgres actually
+    wrote. The nightly sync re-reads a file already stored and reported its whole size as
+    synced, so a re-run of identical rows has to come back as zero here."""
+    kw = dict(update={"nav": "excluded.nav"},
+              update_where="bulk_nav.nav IS DISTINCT FROM excluded.nav")
+    first = _upsert(con, [(1, "2025-01-01", 10.0), (2, "2025-01-01", 20.0)], **kw)
+    assert (first.rows_written, first.rows_changed) == (2, 2)
+
+    again = _upsert(con, [(1, "2025-01-01", 10.0), (2, "2025-01-01", 20.0)], **kw)
+    assert (again.rows_written, again.rows_changed) == (2, 0)
+
+    # One corrected, one unchanged, one new -- across two batches, so the count is summed.
+    mixed = _upsert(con, [(1, "2025-01-01", 11.0), (2, "2025-01-01", 20.0), (3, "2025-01-01", 30.0)],
+                    batch_size=2, **kw)
+    assert (mixed.rows_written, mixed.rows_changed, mixed.batches) == (3, 2, 2)
+
+    insert_only = _upsert(con, [(1, "2025-01-01", 99.0), (4, "2025-01-01", 40.0)], update=bulk.DO_NOTHING)
+    assert insert_only.rows_changed == 1
+
+
 def test_upsert_null_stored_value_is_corrected(con):
     """`IS DISTINCT FROM`, not `!=`: with `!=` a stored NULL yields NULL, the
     WHERE reads it as false, and the row would silently never be filled in."""

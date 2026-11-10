@@ -2,7 +2,8 @@ import datetime
 import logging
 import re
 import ssl
-from typing import Dict, Generator, List, Optional, Tuple
+import time
+from typing import Any, Dict, Generator, List, Optional, Tuple
 import urllib.request
 
 logger = logging.getLogger("amfi_client")
@@ -81,6 +82,85 @@ AMFI_AMC_CATALOG = [
 ]
 
 
+#: Whole-download deadlines. urlopen's `timeout` bounds each socket read, not the download:
+#: a body that trickles in a few bytes inside every timeout never ends, and the job or
+#: backfill waiting on it shows "running" for good while every other sync is refused.
+#: Several times what a healthy download takes (the daily file is ~1.5 MB, one scheme
+#: type's 89-day history report tens of MB), so they only ever end a hang.
+DAILY_DOWNLOAD_DEADLINE_SECONDS = 180.0
+HISTORY_DOWNLOAD_DEADLINE_SECONDS = 600.0
+AMC_REPORT_DEADLINE_SECONDS = 300.0
+
+
+class TruncatedDownload(Exception):
+    """A response body that ended before the server said it would."""
+
+
+def read_body(resp: Any, deadline_seconds: float, what: str) -> Tuple[bytes, bool]:
+    """Reads a whole response body within `deadline_seconds`. Returns (body, framed):
+    `framed` is True when the body's completeness was checked against the response's own
+    framing (Content-Length, or chunked encoding, which http.client itself verifies).
+
+    read1(), not read(): one read() blocks until its whole size arrives, so a trickle could
+    sit inside it past any deadline. read1() returns whatever one socket read brings, so the
+    deadline is checked between pieces. It also means the short-body check http.client makes
+    inside read() no longer happens -- read1() just returns b"" when the connection closes
+    early -- so the length is compared here."""
+    deadline = time.monotonic() + deadline_seconds
+    pieces: List[bytes] = []
+    size = 0
+    while True:
+        if time.monotonic() > deadline:
+            raise TimeoutError(f"{what}: still downloading after {deadline_seconds:g}s ({size:,} bytes so far)")
+        piece = resp.read1(1 << 16)
+        if not piece:
+            break
+        pieces.append(piece)
+        size += len(piece)
+    body = b"".join(pieces)
+    headers = getattr(resp, "headers", None)
+    chunked = "chunked" in str((headers.get("Transfer-Encoding") if headers is not None else "") or "").lower()
+    expected = headers.get("Content-Length") if headers is not None else None
+    if chunked:
+        return body, True
+    try:
+        expected_size = int(expected) if expected is not None else None
+    except ValueError:
+        expected_size = None
+    if expected_size is None:
+        return body, False
+    if size != expected_size:
+        raise TruncatedDownload(f"{what}: received {size:,} of {expected_size:,} bytes")
+    return body, True
+
+
+def nav_report_is_whole(text: str) -> bool:
+    """Whether a NAV report that came without Content-Length ends on a complete line.
+
+    Such a body ends when the connection closes, so one cut off mid-transfer looks like a
+    shorter file: it parses, its rows merge, and a backfill chunk is checkpointed done with
+    the rest of its range missing for good. A cut almost always lands mid-row, leaving a last
+    row with fewer fields than the header. Field count, not the date: AMFI does publish rows
+    with an empty date (";11.3022;"), and those still carry every field."""
+    lines = [line for line in text.splitlines() if line.strip()]
+    if not lines:
+        return True
+    header = next((line for line in lines if "scheme code" in line.lower()), None)
+    last = lines[-1]
+    if header is not None and ";" in last:
+        return last.count(";") == header.count(";")
+    return text.endswith("\n")
+
+
+def _read_nav_text(resp: Any, deadline_seconds: float, what: str) -> str:
+    """A NAV report's text, read within the deadline and refused if it arrived incomplete."""
+    body, framed = read_body(resp, deadline_seconds, what)
+    text = body.decode("utf-8", errors="ignore")
+    if not framed and not nav_report_is_whole(text):
+        raise TruncatedDownload(f"{what}: the body ends mid-row ({len(body):,} bytes), so it was cut off")
+    return text
+
+
 class AmfiClient:
     """Official AMFI portal download client and robust header-aware text parser."""
 
@@ -101,7 +181,7 @@ class AmfiClient:
         try:
             req = urllib.request.Request(self.NAV_DOWNLOAD_PAGE, headers=self.headers)
             with urllib.request.urlopen(req, context=self.ssl_ctx, timeout=15) as resp:
-                html = resp.read().decode("utf-8", errors="ignore")
+                html = read_body(resp, 60.0, "AMC directory")[0].decode("utf-8", errors="ignore")
 
             f_matches = re.findall(r'self\.__next_f\.push\(\[1,\s*"(.*?)"\]\)', html)
             all_text = "".join(f_matches)
@@ -144,7 +224,7 @@ class AmfiClient:
         try:
             with urllib.request.urlopen(req, context=self.ssl_ctx, timeout=60) as resp:
                 if resp.status == 200:
-                    data = resp.read().decode("utf-8", errors="ignore")
+                    data = _read_nav_text(resp, AMC_REPORT_DEADLINE_SECONDS, f"AMC report mf_id={mf_id}")
                     return data
                 else:
                     logger.warning(f"HTTP {resp.status} for mf_id={mf_id}")
@@ -187,7 +267,8 @@ class AmfiClient:
                     if resp.status != 200:
                         logger.warning(f"HTTP {resp.status} for bulk report tp={tp} {frmdt_str} to {todt_str}")
                         return None
-                    body = resp.read().decode("utf-8", errors="ignore")
+                    body = _read_nav_text(resp, HISTORY_DOWNLOAD_DEADLINE_SECONDS,
+                                          f"bulk report tp={tp} {frmdt_str} to {todt_str}")
             except Exception as e:
                 logger.error(f"Error downloading bulk report tp={tp} {frmdt_str} to {todt_str}: {e}")
                 return None
@@ -205,7 +286,7 @@ class AmfiClient:
         try:
             with urllib.request.urlopen(req, context=self.ssl_ctx, timeout=30) as resp:
                 if resp.status == 200:
-                    return resp.read().decode("utf-8", errors="ignore")
+                    return _read_nav_text(resp, DAILY_DOWNLOAD_DEADLINE_SECONDS, "NAVAll.txt")
                 else:
                     logger.warning(f"HTTP {resp.status} downloading NAVAll.txt")
                     return None

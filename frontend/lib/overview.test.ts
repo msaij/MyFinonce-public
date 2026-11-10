@@ -6,6 +6,8 @@ import {
   ROTATION_LABELS,
   VOL_LOOKBACKS,
   ambiguousCategories,
+  breadthPct,
+  classBreadthSummary,
   formatCrore,
   formatPp,
   onePerFund,
@@ -13,6 +15,7 @@ import {
   peerGroupLabel,
   periodLabel,
   pickOption,
+  resolveOverviewTab,
   robustRange,
   windowDays,
 } from "./overview";
@@ -58,6 +61,42 @@ describe("Overview formatting", () => {
   });
 });
 
+describe("Overview tabs", () => {
+  it("opens the tab a URL names, and the old tab ids on the panels they now live in", () => {
+    expect(resolveOverviewTab(null, null)).toEqual({ tab: "market", subTab: "alpha" });
+    expect(resolveOverviewTab("categories", null)).toEqual({ tab: "categories", subTab: "alpha" });
+    expect(resolveOverviewTab("leaders", "laggard")).toEqual({ tab: "leaders", subTab: "laggard" });
+    expect(resolveOverviewTab("funds", null).tab).toBe("funds");
+    expect(resolveOverviewTab("pulse", null).tab).toBe("market");
+    expect(resolveOverviewTab("rotation", null).tab).toBe("categories");
+    expect(resolveOverviewTab("quadrant", null)).toEqual({ tab: "leaders", subTab: "quadrant" });
+  });
+
+  it("lets an old tab id win over a stale sub-tab, and falls back on anything unknown", () => {
+    expect(resolveOverviewTab("quadrant", "laggard")).toEqual({ tab: "leaders", subTab: "quadrant" });
+    expect(resolveOverviewTab("nonsense", "nonsense")).toEqual({ tab: "market", subTab: "alpha" });
+  });
+});
+
+describe("Breadth", () => {
+  it("is the share of funds up, and nothing at all when no fund was ranked", () => {
+    expect(breadthPct({ funds: 8, advancers: 2 })).toBe(25);
+    expect(breadthPct({ funds: 0, advancers: 0 })).toBeNull();
+    expect(breadthPct(null)).toBeNull();
+  });
+
+  it("lists every other class's breadth in order", () => {
+    const rows = [
+      { asset_class: "Equity", funds: 100, advancers: 20 },
+      { asset_class: "Hybrid", funds: 50, advancers: 32 },
+      { asset_class: "Debt", funds: 30, advancers: 29 },
+      { asset_class: "Gold & Commodities", funds: 0, advancers: 0 },
+    ];
+    expect(classBreadthSummary(rows, "Equity")).toBe("Hybrid 64% · Debt 97%");
+    expect(classBreadthSummary(undefined, "Equity")).toBe("");
+  });
+});
+
 describe("Peer groups", () => {
   it("names the asset class only where the category alone is ambiguous", () => {
     const amb = ambiguousCategories([
@@ -67,6 +106,16 @@ describe("Peer groups", () => {
     ]);
     expect(peerGroupLabel("Index Funds", "Debt", amb)).toBe("Index Funds (Debt)");
     expect(peerGroupLabel("Liquid Fund", "Cash & Liquid", amb)).toBe("Liquid Fund");
+  });
+
+  it("shows the finer group a fund is ranked in, and the category where they are the same", () => {
+    const amb = new Set(["Index Funds"]);
+    expect(peerGroupLabel("Index Funds", "Equity", amb, "Tracks Nifty 50")).toBe("Tracks Nifty 50");
+    expect(peerGroupLabel("Sectoral/ Thematic", "Equity", amb, "Thematic: Healthcare & Pharma")).toBe("Thematic: Healthcare & Pharma");
+    // An index fund whose name names no index keeps the category, with its asset class.
+    expect(peerGroupLabel("Index Funds", "Debt", amb, "Index Funds")).toBe("Index Funds (Debt)");
+    expect(peerGroupLabel("Large Cap Fund", "Equity", amb, "Large Cap Fund")).toBe("Large Cap Fund");
+    expect(peerGroupLabel("Large Cap Fund", "Equity", amb, null)).toBe("Large Cap Fund");
   });
 
   it("lists a fund once, keeping its Direct plan", () => {

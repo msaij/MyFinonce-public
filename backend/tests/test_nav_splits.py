@@ -110,3 +110,49 @@ def test_detection_reports_the_events_it_would_adjust(db_con):
         con.close()
     assert len(events) == 1
     assert events[0]["scheme_code"] == 107 and events[0]["ratio"] == pytest.approx(0.1, abs=0.005)
+
+
+# --- scoped scans ---------------------------------------------------------------------------
+#
+# Scanning all history (27M rows) for split events ran up against the 60s statement timeout
+# and was cancelled on three nightly refreshes in a week. The nightly run now scans a recent
+# window; a full scan, with its own longer timeout, still runs weekly and after a backfill.
+
+
+def test_a_windowed_scan_adjusts_a_recent_split_and_leaves_older_history_unscanned(db_con):
+    # Day 2 is an old 10:1 split; day 8 a recent one.
+    _seed(301, "Old split fund", [100.0, 101.0, 10.1, 10.2, 10.3, 10.4, 10.5, 10.6])
+    _seed(302, "Recent split fund", [50.0, 50.5, 51.0, 51.5, 52.0, 52.5, 53.0, 5.31])
+
+    since = START + datetime.timedelta(days=5)
+    db.normalize_nav_splits(since=since)
+
+    assert _navs(301)[0] == pytest.approx(100.0), "an event before the window is not scanned"
+    assert _navs(302)[6] == pytest.approx(5.31, abs=0.01), "the recent event is adjusted"
+    assert _navs(302)[0] == pytest.approx(5.01, abs=0.01), "and so is all history before it"
+
+
+def test_a_full_scan_still_finds_what_a_window_cannot(db_con):
+    _seed(303, "Old split fund", [100.0, 101.0, 10.1, 10.2])
+    assert db.normalize_nav_splits(since=START + datetime.timedelta(days=3)) == 0
+    assert db.normalize_nav_splits() == 2
+    assert _navs(303)[1] == pytest.approx(10.1, abs=0.01)
+
+
+def test_a_full_scan_runs_under_a_longer_statement_timeout(db_con, monkeypatch):
+    seen = {}
+    real = db.find_nav_split_events
+
+    def spy(con, since=None):
+        seen["timeout"] = con.execute("SHOW statement_timeout").fetchone()[0]
+        return real(con, since)
+
+    monkeypatch.setattr(db, "find_nav_split_events", spy)
+    db.normalize_nav_splits()
+    assert seen["timeout"] == "15min"
+    # The pool resets it before the connection is lent out again.
+    con = connection.get_connection()
+    try:
+        assert con.execute("SHOW statement_timeout").fetchone()[0] == "1min"
+    finally:
+        con.close()

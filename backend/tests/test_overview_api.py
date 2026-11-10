@@ -51,6 +51,73 @@ def test_pulse_kpis_are_the_whole_markets(market):
     assert (body["first_nav_date"], body["last_nav_date"]) == (DATES[0].isoformat(), GLOBAL_MAX.isoformat())
 
 
+def test_breadth_and_median_tiles_lead_with_equity(market):
+    """Debt and cash funds rise in almost any window: counted with equity, breadth could
+    hardly fall below a third whatever equities did. The tiles lead with equity; every class
+    is listed. Equity here: 111 (+73%), Mid Cap +10..+18, Small Cap -6, -4, -2, -1, +1."""
+    body = TestClient(app).get(f"/api/overview/pulse-kpis?{WINDOW}").json()
+    eq = body["headline"]
+    assert eq["asset_class"] == "Equity"
+    assert (eq["funds"], eq["advancers"], eq["decliners"], eq["unchanged"]) == (11, 7, 4, 0)
+    # Sorted: -6 -4 -2 -1 1 | 10 | 12 14 16 18 73.
+    assert eq["median_return"] == pytest.approx(10.0, abs=1e-3)
+    assert eq["mean_return"] == pytest.approx(131 / 11, abs=1e-3)
+    classes = {c["asset_class"]: c for c in body["by_asset_class"]}
+    assert list(classes) == ["Equity", "Cash & Liquid"], "in the page's asset-class order"
+    assert classes["Equity"]["funds"] == 11
+    assert (classes["Cash & Liquid"]["funds"], classes["Cash & Liquid"]["unchanged"]) == (1, 1), "222 is flat"
+
+
+def _seed_twins(first_code, returns_direct, returns_regular):
+    """Funds with a Direct and a Regular plan each: one portfolio, two schemes."""
+    con = connection.get_connection()
+    n = len(DATES) - 1
+    try:
+        for i, (rd, rr) in enumerate(zip(returns_direct, returns_regular)):
+            for plan, r, code in (("Direct", rd, first_code + 2 * i), ("Regular", rr, first_code + 2 * i + 1)):
+                con.execute("INSERT INTO schemes (scheme_code, scheme_name, fund_house, category, plan_type, option_type) "
+                            "VALUES (%s, %s, 'Twin AMC', 'Equity Scheme - Flexi Cap Fund', %s, 'Growth')",
+                            (code, f"Twin Fund {i} - {plan} Plan - Growth", plan))
+                con.executemany("INSERT INTO nav_history (scheme_code, nav_date, nav) VALUES (%s, %s, %s)",
+                                [(code, d.isoformat(), 100.0 * (1 + r / 100.0) ** (j / n)) for j, d in enumerate(DATES)])
+    finally:
+        con.close()
+
+
+def test_a_funds_direct_and_regular_plans_count_once(db_con):
+    """Over all plans, a fund's two plans are one fund: counted twice, every median weighted
+    each fund double (grill O14: the tile and Category Rotation disagreed on the median)."""
+    _seed_twins(9001, [10, 11, 12, 13, 14], [9, 10, 11, 12, 13])
+    _refresh()
+    eq = TestClient(app).get(f"/api/overview/pulse-kpis?{WINDOW}").json()["headline"]
+    # 111 (+73%) and the five Direct plans: 10 11 12 | 13 14 73.
+    assert eq["funds"] == 6
+    assert eq["median_return"] == pytest.approx(12.5, abs=1e-3)
+    regular = TestClient(app).get(f"/api/overview/pulse-kpis?{WINDOW}&plan_type=Regular").json()["headline"]
+    assert regular["funds"] == 5 and regular["median_return"] == pytest.approx(11.0, abs=1e-3)
+
+
+def test_the_leaders_filters_reuse_one_ranking(market, monkeypatch):
+    """Peer medians never depend on the asset-class or category filter, so changing either
+    must not re-run the ranking (grill O16); the headline tiles share it too."""
+    from app.services import market as market_service
+
+    calls = []
+    real = market_service.db.get_advanced_leaders_dataframe
+    monkeypatch.setattr(market_service.db, "get_advanced_leaders_dataframe",
+                        lambda **kw: calls.append(kw) or real(**kw))
+    cache.clear_all_caches()
+    client = TestClient(app)
+    everything = client.get(f"/api/leaders?{LEADERS_WINDOW}").json()
+    mid = client.get(f"/api/leaders?{LEADERS_WINDOW}&broad_cat=Equity&sub_cat=Mid%20Cap%20Fund").json()
+    client.get(f"/api/overview/pulse-kpis?{WINDOW}")
+    assert len(calls) == 1
+    assert {r["scheme_code"] for r in mid["rows"]} == {8001, 8002, 8003, 8004, 8005}
+    by_code = {r["scheme_code"]: r for r in everything["rows"]}
+    assert all(r["cat_alpha_pct"] == by_code[r["scheme_code"]]["cat_alpha_pct"] for r in mid["rows"])
+    assert mid["categories_by_class"] == everything["categories_by_class"], "the choices, from the whole market"
+
+
 def test_leaders_rows_carry_amfis_benchmark_figures(market):
     con = connection.get_connection()
     try:

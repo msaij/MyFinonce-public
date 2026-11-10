@@ -146,6 +146,39 @@ def apply_keyword_filter(df: pd.DataFrame, search_query: str) -> pd.DataFrame:
     return df[mask].copy()
 
 
+def category_extremes(df: pd.DataFrame) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
+    """(leading, lagging): the categories whose median fund did best and worst over the
+    window, among categories with MIN_FUNDS_FOR_LEADING_CATEGORY distinct funds. The median
+    is over the rows given: pass one row per fund (services.market.one_row_per_fund) for a
+    median in which a fund's Direct and Regular plans count once."""
+    if df.empty:
+        return None, None
+    # Grouped by asset class + SEBI category, and only categories with enough funds to mean
+    # something.
+    cat_key = ["asset_class", "peer_category"] if {"asset_class", "peer_category"} <= set(df.columns) else ["category"]
+    # Counted in distinct FUNDS: a fund's Direct and Regular plans are one fund twice, and
+    # four funds shown as eight schemes once crowned a category on four funds.
+    fund_col = "scheme_name" if "scheme_name" in df.columns else "period_return_pct"
+    cats = df.groupby(cat_key).agg(median=("period_return_pct", "median"), count=(fund_col, "nunique"))
+    cats = cats[cats["count"] >= MIN_FUNDS_FOR_LEADING_CATEGORY].sort_values("median", ascending=False)
+
+    def _cat_name(key: Any) -> str:
+        if isinstance(key, tuple):
+            asset_class, category = key
+            return f"{category} ({asset_class})"
+        return str(key)
+
+    # Every qualifying category on the same median (a 1-day window, where all returns are 0):
+    # "leading" and "weakest" would be row order, not a market signal. A single qualifying
+    # category is still named leading, as before.
+    no_spread = len(cats) > 1 and cats["median"].iloc[0] == cats["median"].iloc[-1]
+    leading = ({"name": _cat_name(cats.index[0]), "return_pct": float(cats["median"].iloc[0]),
+                "funds": int(cats["count"].iloc[0])} if not cats.empty and not no_spread else None)
+    lagging = ({"name": _cat_name(cats.index[-1]), "return_pct": float(cats["median"].iloc[-1]),
+                "funds": int(cats["count"].iloc[-1])} if len(cats) > 1 and not no_spread else None)
+    return leading, lagging
+
+
 def build_leaders_dataset(df_all: pd.DataFrame, search_query: str = "") -> Dict[str, Any]:
     """Composes the full pipeline the page needs: keyword filter -> min-
     trading-days guard -> Quartile Rank column -> quadrant classification
@@ -185,29 +218,7 @@ def build_leaders_dataset(df_all: pd.DataFrame, search_query: str = "") -> Dict[
         # Nobody beat their peers (on a 1-day window every return is 0): the "top fund" would
         # be whichever row sorted first, shown as "0.00 pp ahead".
         top_alpha_row = None
-    # Grouped as the peers are (asset class + SEBI category), and only categories with
-    # enough funds to mean something.
-    cat_key = ["asset_class", "peer_category"] if {"asset_class", "peer_category"} <= set(df.columns) else ["category"]
-    # Counted in distinct FUNDS: a fund's Direct and Regular plans are one fund twice, and
-    # four funds shown as eight schemes once crowned a category on four funds.
-    fund_col = "scheme_name" if "scheme_name" in df.columns else "period_return_pct"
-    cats = df.groupby(cat_key).agg(median=("period_return_pct", "median"), count=(fund_col, "nunique"))
-    cats = cats[cats["count"] >= MIN_FUNDS_FOR_LEADING_CATEGORY].sort_values("median", ascending=False)
-
-    def _cat_name(key: Any) -> str:
-        if isinstance(key, tuple):
-            asset_class, category = key
-            return f"{category} ({asset_class})"
-        return str(key)
-
-    # Every qualifying category on the same median (a 1-day window, where all returns are 0):
-    # "leading" and "weakest" would be row order, not a market signal. A single qualifying
-    # category is still named leading, as before.
-    no_spread = len(cats) > 1 and cats["median"].iloc[0] == cats["median"].iloc[-1]
-    leading_category = ({"name": _cat_name(cats.index[0]), "return_pct": float(cats["median"].iloc[0]),
-                         "funds": int(cats["count"].iloc[0])} if not cats.empty and not no_spread else None)
-    lagging_category = ({"name": _cat_name(cats.index[-1]), "return_pct": float(cats["median"].iloc[-1]),
-                         "funds": int(cats["count"].iloc[-1])} if len(cats) > 1 and not no_spread else None)
+    leading_category, lagging_category = category_extremes(df)
 
     # Quadrant classification: only funds with a real, measurable volatility figure
     # (never a fabricated one) -- matches the original's df_quad filter exactly.

@@ -224,6 +224,21 @@ def test_weekend_trade_is_allotted_at_the_next_business_days_nav_and_says_so(see
     assert any("2023-03-06" in w and "next business day" in w for w in r.json()["warnings"])
 
 
+def test_a_liquid_funds_missing_saturday_rolls_to_its_sunday_nav_without_calling_it_a_business_day(seeded):
+    """Liquid funds publish every day, but AMFI's data lacks some of their Saturdays. The
+    order still takes the next NAV on record -- Sunday's, which is what a Saturday order in
+    a liquid fund is allotted at -- and the warning must not call Sunday a business day."""
+    days = [d(2024, 11, 1) + datetime.timedelta(days=i) for i in range(61)]
+    seed([(1009, "Kappa Liquid Fund - Direct Plan - Growth", "Kappa MF", "Debt Scheme - Liquid Fund", "Direct", "Growth")],
+         {1009: [(day, 1000.0 + 0.2 * i) for i, day in enumerate(days) if day != d(2024, 12, 7)]})
+    pid = new_portfolio(seeded)
+    r = add_txn(seeded, portfolio_id=pid, scheme_code=1009, txn_type="BUY", trade_date="2024-12-07", amount=5000)
+    assert r.status_code == 200, r.text
+    assert r.json()["transactions"][0]["trade_date"] == "2024-12-08"
+    [warning] = [w for w in r.json()["warnings"] if "2024-12-08" in w]
+    assert "(Sunday)" in warning and "business day" not in warning
+
+
 def test_a_date_amfi_has_not_published_yet_is_refused_not_priced_at_an_older_nav(seeded):
     """The seeded history ends 2024-12-31, as if that were the latest sync. A purchase on the
     next business day can't be priced yet; yesterday's NAV would leave its units wrong."""

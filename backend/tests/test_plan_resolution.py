@@ -191,7 +191,7 @@ def test_full_refresh_runs_nav_then_resolution_then_ter_then_one_rebuild(seeded,
                         lambda _trigger="manual", refresh_summary=True: (calls.append(f"nav(refresh={refresh_summary})"), (True, "5 NAVs"))[1])
     monkeypatch.setattr(amfi_sync, "restate_recent_navs",
                         lambda **kw: (calls.append("restate"), {"ok": True, "checked": 7, "restated": 1})[1])
-    monkeypatch.setattr(db, "normalize_nav_splits", lambda: (calls.append("splits"), 0)[1])
+    monkeypatch.setattr(db, "normalize_nav_splits", lambda since=None: (calls.append("splits"), 0)[1])
     monkeypatch.setattr(amfi_sync, "resolve_plan_options",
                         lambda: (calls.append("resolve"), {"ok": True, "resolved": 3, "plan_changed": 1, "option_changed": 0})[1])
     monkeypatch.setattr(amfi_sync, "sync_official_ter",
@@ -249,6 +249,74 @@ def test_resolution_is_skipped_when_the_nav_sync_failed(seeded, monkeypatch):
 
     result = amfi_sync.sync_all(_trigger="test")
     assert result["ok"] is False and result["resolve"]["ok"] is False
+    # Recorded as skipped rather than left out, so the page still lists the step.
+    assert result["splits"]["ok"] is False and "Skipped" in result["splits"]["reason"]
+
+
+def _quiet_chain(monkeypatch, calls):
+    monkeypatch.setattr(amfi_sync, "sync_daily_nav", lambda _trigger="manual", refresh_summary=True: (True, "5 NAVs"))
+    monkeypatch.setattr(amfi_sync, "restate_recent_navs", lambda **kw: {"ok": True})
+    monkeypatch.setattr(amfi_sync, "resolve_plan_options", lambda: {"ok": True, "resolved": 0, "plan_changed": 0, "option_changed": 0})
+    monkeypatch.setattr(amfi_sync, "sync_official_ter", lambda _trigger="manual": (True, "TER ok"))
+    monkeypatch.setattr(amfi_sync, "_evaluate_holdings_alerts", lambda: calls.append("alerts"))
+    monkeypatch.setattr("app.data_audit.run_data_audit", lambda trigger=None: {"run_id": 1, "summary": {}})
+
+
+def test_alerts_wait_while_recent_splits_are_unadjusted(seeded, monkeypatch):
+    """09 Nov 2026: the split repair failed and the chain judged the owner's alerts anyway --
+    an unadjusted split reads as a -90% fall. A full scan that failed but fell back to the
+    recent window has adjusted what the alerts read, so they go ahead."""
+    calls = []
+    _quiet_chain(monkeypatch, calls)
+    monkeypatch.setattr(db, "refresh_summary_table", lambda: None)
+
+    def broken(since=None):
+        raise RuntimeError("statement timeout")
+
+    monkeypatch.setattr(amfi_sync, "normalize_splits", broken)
+    amfi_sync.sync_all(_trigger="test")
+    assert calls == []
+
+    monkeypatch.setattr(amfi_sync, "normalize_splits",
+                        lambda since=None: {"ok": False, "recent_ok": True, "rows_adjusted": 0, "reason": "full scan failed"})
+    amfi_sync.sync_all(_trigger="test")
+    assert calls == ["alerts"]
+
+
+def test_a_failed_rebuild_keeps_every_steps_record(seeded, monkeypatch):
+    """It used to replace the whole result with one error line and mark the run failed, so the
+    chain ran again three hours later though every step had landed."""
+    calls = []
+    _quiet_chain(monkeypatch, calls)
+    monkeypatch.setattr(amfi_sync, "normalize_splits", lambda since=None: {"ok": True, "recent_ok": True, "rows_adjusted": 0})
+
+    def boom():
+        raise RuntimeError("disk full")
+
+    monkeypatch.setattr(db, "refresh_summary_table", boom)
+    result = amfi_sync.sync_all(_trigger="test")
+    assert result["ok"] is True and result["nav"]["ok"] is True and result["ter"]["ok"] is True
+    assert result["rebuild"] == {"ok": False, "reason": "disk full"}
+    assert calls == [], "alerts would judge a table that was not rebuilt"
+
+
+def test_a_plan_amfi_states_is_reported_not_overwritten(seeded, monkeypatch):
+    """The nightly flip of November 2026: AMFI's file labels 360 ONE Gold ETF "Direct", the NAV
+    match said "Regular". The 23:30 sync wrote AMFI's label, 00:05 overwrote it, and the next
+    23:30 wrote it back -- 68 schemes "corrected" every night."""
+    _feed(monkeypatch, [MOTILAL])
+    con = connection.get_connection()
+    try:  # Stored 'Regular' as AMFI's Plan column says, though its NAV is the Direct figure.
+        con.execute("UPDATE schemes SET plan_source = 'amfi' WHERE scheme_code = 145834")
+    finally:
+        con.close()
+
+    result = amfi_sync.resolve_plan_options()
+    assert result["plan_changed"] == 0
+    assert result["plan_conflicts"] == 1
+    assert result["sample_plan_conflicts"] == [
+        {"scheme_code": 145834, "stated": "Regular", "stated_by": "amfi", "navs_say": "Direct"}]
+    assert _plans()[145834][0] == "Regular"
 
 
 def test_a_later_nav_sync_does_not_blank_a_resolved_plan(seeded, monkeypatch):

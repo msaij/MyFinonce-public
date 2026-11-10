@@ -4,7 +4,7 @@
  */
 
 import type { MedianOutcome, PortfolioKey, Position, PreviewResult, Transaction, TransactionDraft, TxnType } from "./api/holdings";
-import { formatInrShort, formatInrWhole, formatSignedPct } from "./format";
+import { formatDate, formatInrShort, formatInrWhole, formatSignedPct } from "./format";
 
 export const TXN_TYPE_LABELS: Record<TxnType, string> = {
   BUY: "Purchase (lump sum)",
@@ -229,6 +229,23 @@ export function earningNowShade(ratePct: number | null | undefined): string | nu
   return `rgb(${mix.join(", ")})`;
 }
 
+/** Where a fund's "Earning now" rate was read from, for the cell's hover text. */
+export function earningNowBasis(p: Pick<Position, "earning_now_method" | "earning_now_from" | "earning_now_to">): string | undefined {
+  const from = p.earning_now_from ? formatDate(p.earning_now_from) : null;
+  const to = p.earning_now_to ? formatDate(p.earning_now_to) : null;
+  if (!from || !to) return undefined;
+  switch (p.earning_now_method) {
+    case "accrual":
+      return `The interest in its weekend NAVs, ${from} to ${to}, annualised. No market is open on a weekend, so the price swings of weekdays are not in it.`;
+    case "trend":
+      return `The trend of its NAV from ${from} to ${to}, annualised: a line fitted through every NAV, so a day's swing in futures prices barely moves it.`;
+    case "trailing":
+      return `NAV growth from ${from} to ${to}, annualised.`;
+    default:
+      return undefined;
+  }
+}
+
 /** A day's or a few days' move: three decimals below 0.1%, where a liquid portfolio's
  *  daily moves live and two decimals would print most of them as 0.00% or 0.01%. */
 export function formatMovePct(value: number | null | undefined): string {
@@ -285,10 +302,27 @@ export function horizonAxis(days: number): { unit: "Day" | "Month" | "Year"; per
   return { unit: "Year", perUnit: 365.25, title: "Years from today" };
 }
 
-/** A window not yet available, stated as what it is waiting for. NAV days rather than a
- *  date, because market holidays make a date a promise the data might not keep. */
+/** A window not yet available, stated as what it is waiting for. Business days rather than
+ *  a date, because market holidays make a date a promise the data might not keep. */
 export function windowPendingText(daysNeeded: number): string {
-  return daysNeeded > 0 ? `Needs ${daysNeeded} more NAV day${daysNeeded === 1 ? "" : "s"}` : "Not available";
+  return daysNeeded > 0 ? `Needs ${daysNeeded} more business day${daysNeeded === 1 ? "" : "s"}` : "Not available";
+}
+
+/** The NAV dates the 1-day tile's moves run between ("5–8 Nov"), or null when they are one
+ *  day's. Each fund counts its own latest move, so on a weekend or holiday, or with a fund
+ *  published late, the moves span several days and end on different dates (liquid funds
+ *  publish every day, others on business days only). Over the funds whose move the tile
+ *  sums: those with a base, as the backend counts them. */
+export function dayMoveSpan(positions: Pick<Position, "day_base" | "prev_nav_date" | "latest_date">[]): string | null {
+  const moving = positions.filter((p) => p.day_base && p.prev_nav_date && p.latest_date);
+  if (!moving.length) return null;
+  const from = moving.map((p) => String(p.prev_nav_date).slice(0, 10)).sort()[0];
+  const ends = moving.map((p) => String(p.latest_date).slice(0, 10)).sort();
+  const to = ends[ends.length - 1];
+  const days = Math.round((Date.parse(`${to}T00:00:00Z`) - Date.parse(`${from}T00:00:00Z`)) / 86_400_000);
+  if (!(days > 1)) return null;
+  const day = (iso: string) => `${Number(iso.slice(8, 10))} ${monthName(iso.slice(0, 7))}`;
+  return from.slice(0, 7) === to.slice(0, 7) ? `${Number(from.slice(8, 10))}–${day(to)}` : `${day(from)} – ${day(to)}`;
 }
 
 const MONTHS = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];

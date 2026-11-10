@@ -394,7 +394,7 @@ def test_if_sold_now_profit_counts_a_reinvested_dividend_once(client):
 KPI_KEYS = {
     "current_value", "invested", "unrealised_gain", "unrealised_pct", "realised_gain", "dividend_income", "stamp_duty",
     "total_gain", "total_gain_pct", "net_contributed", "xirr_pct", "xirr_note", "xirr_available_on", "oldest_nav_date",
-    "first_investment_date", "earning_now_pct", "earning_now_per_day", "earning_now_coverage_pct", "earning_now_days",
+    "first_investment_date", "earning_now_pct", "earning_now_per_day", "earning_now_coverage_pct", "earning_now_windows",
     "sell_now_value", "sell_now_stt", "sell_now_profit", "sell_now_excluded", "avg_days_invested",
     "days_since_first_investment", "twr_since_start_pct", "benchmark_since_start_pct", "excess_since_start_pp",
     "benchmark_name", "gain_vs_peers", "peer_gain", "day_change", "day_change_pct", "day_benchmark_pct",
@@ -407,7 +407,8 @@ POSITION_KEYS = {
     "cost_basis", "latest_nav", "current_value", "unrealised_gain", "unrealised_pct", "realised_gain", "dividend_income",
     "dividend_reinvested", "stamp_duty", "total_invested", "total_redeemed", "day_change", "day_base", "xirr_pct",
     "xirr_note", "xirr_available_on", "first_date", "txn_count", "portfolio_ids", "is_closed", "flags", "asset_class",
-    "prev_nav_date", "weight_pct", "earning_now_pct", "earning_now_per_day", "earning_now_from", "earning_now_behind",
+    "prev_nav_date", "weight_pct", "earning_now_pct", "earning_now_per_day", "earning_now_method", "earning_now_from",
+    "earning_now_to", "earning_now_behind",
     "sell_now_value", "sell_now_stt", "sell_now_profit", "sell_now_note",
 }
 
@@ -545,6 +546,7 @@ def test_alerts_wait_for_the_full_syncs_rebuild(monkeypatch):
     as a -90% fall -- so they run at the end instead."""
     calls = []
     monkeypatch.setattr(amfi_sync, "_sync_daily_nav_impl", lambda refresh_summary=True: (True, "ok"))
+    monkeypatch.setattr(amfi_sync, "_repair_recent_splits_and_rebuild", lambda msg, since=None: (True, msg))
     monkeypatch.setattr(amfi_sync, "_record_sync_result", lambda *args: None)
     monkeypatch.setattr(amfi_sync, "_evaluate_holdings_alerts", lambda: calls.append("evaluated"))
     amfi_sync.sync_daily_nav(refresh_summary=False)

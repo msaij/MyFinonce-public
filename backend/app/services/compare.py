@@ -37,7 +37,7 @@ import numpy as np
 import pandas as pd
 
 from app import quant_analytics as qa
-from app.classification import classify, is_idcw, sebi_category
+from app.classification import classify, is_idcw, peer_group, sebi_category
 from app.core.cache import cached
 from app.db.connection import fetchdf, get_connection
 from app.db.queries import format_scheme_display_name
@@ -472,6 +472,7 @@ def _load_peers(categories: Sequence[str]) -> pd.DataFrame:
     if df.empty:
         return df
     df["peer_category"] = [sebi_category(c) for c in df["category"]]
+    df["peer_group"] = [peer_group(c, n) for c, n in zip(df["category"], df["scheme_name"])]
     df["asset_class"] = [classify(c, b, n) for c, b, n in zip(df["category"], df["broad_category"], df["scheme_name"])]
     return df
 
@@ -507,13 +508,15 @@ def _cagr_from_cumulative(pct: Any, years: float) -> Optional[float]:
 
 
 def peer_context(fund: Dict[str, Any], peers: pd.DataFrame) -> Dict[str, Any]:
-    """Where the fund sits among ACTIVE schemes of its own SEBI category, asset class and plan
-    type -- the grouping the Overview and Leaders pages use (db.queries: asset_class,
-    peer_category, plan).
+    """Where the fund sits among ACTIVE schemes of its own peer group, asset class and plan
+    type -- the grouping the Overview and Leaders pages use (app.peer_ranking: asset_class,
+    peer_group, plan).
 
-    * SEBI category, not AMFI's raw label: the legacy "Income/Debt Oriented Schemes - Liquid
-      Fund" and "Debt Scheme - Liquid Fund" are one category, and ranking on the raw label
-      split it in two (Quant Liquid Direct ranked 21 of 24 instead of 41 of 49).
+    * Peer group, not AMFI's raw label: "Income/Debt Oriented Schemes - Liquid Fund" and
+      "Debt Scheme - Liquid Fund" are one category, and ranking on the raw label split it in
+      two (Quant Liquid Direct ranked 21 of 24 instead of 41 of 49). And for the catch-all
+      categories, the finer group (classification.peer_group): a Nifty 50 index fund among
+      Nifty 50 trackers, a pharma fund among healthcare funds.
     * Asset class too: "Index Funds", "Other ETFs" and "FoF Domestic" each hold equity, debt,
       gold and overseas trackers. A Nifty 50 index fund was ranked among 330 "Index Funds"
       including target-maturity debt funds, and SBI Gold Fund among equity FoFs.
@@ -523,26 +526,27 @@ def peer_context(fund: Dict[str, Any], peers: pd.DataFrame) -> Dict[str, Any]:
       For the same reason an IDCW fund itself gets the peer medians but no rank.
     Ties share a rank (1 + the number of peers strictly ahead)."""
     category = sebi_category(fund.get("category"))
+    group = peer_group(fund.get("category"), fund.get("scheme_name"))
     asset_class = fund.get("asset_class")
     plan_label = fund.get("plan_type") or "Unspecified plan"
     out: Dict[str, Any] = {
-        "peer_group": f"{category or 'Uncategorised'} - {plan_label}",
+        "peer_group": f"{group or 'Uncategorised'} - {plan_label}",
         "n_1y": 0, "median_1y_pct": None, "rank_1y": None,
         "n_3y": 0, "median_3y_cagr_pct": None, "rank_3y": None,
         "n_ter": 0, "median_ter_pct": None,
         "rank_note": None,
     }
-    if peers.empty or not category:
+    if peers.empty or not group:
         return out
-    if "peer_category" not in peers.columns:
-        peers = peers.assign(peer_category=[sebi_category(c) for c in peers["category"]])
+    if "peer_group" not in peers.columns:
+        peers = peers.assign(peer_group=[peer_group(c, n) for c, n in zip(peers["category"], peers["scheme_name"])])
     if "asset_class" not in peers.columns:
         broad = peers["broad_category"] if "broad_category" in peers.columns else [None] * len(peers)
         peers = peers.assign(asset_class=[classify(c, b, n) for c, b, n in zip(peers["category"], broad, peers["scheme_name"])])
-    same_cat = peers[peers["peer_category"] == category]
+    same_cat = peers[peers["peer_group"] == group]
     if asset_class and same_cat["asset_class"].nunique() > 1:
-        # "Index Funds (Debt) - Direct": the category alone does not say which group it is.
-        out["peer_group"] = f"{category} ({asset_class}) - {plan_label}"
+        # "Index Funds (Debt) - Direct": the group alone does not say which it is.
+        out["peer_group"] = f"{group} ({asset_class}) - {plan_label}"
     plan = fund.get("plan_type") or ""
     g = same_cat[same_cat["plan_type"].fillna("") == plan]
     if asset_class:

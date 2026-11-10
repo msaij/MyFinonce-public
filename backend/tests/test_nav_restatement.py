@@ -231,6 +231,63 @@ def test_the_hazard_is_real_naively_rewriting_the_window_corrupts_older_history(
     assert any(after[d] != before[d] for d in OUTSIDE), "rows outside the window were rescaled again"
 
 
+# --- the same hazard on the backfill path -------------------------------------------------
+#
+# A backfill chunk (and the catch-up's missed-day fill) writes AMFI's raw history in bulk.
+# It used to overwrite every stored NAV that differed -- the naive merge above -- so each
+# re-run of the backfill re-planted the split cliffs it was meant to leave alone.
+
+
+def test_a_backfill_chunk_over_normalised_history_leaves_it_alone(db_con, monkeypatch):
+    before = _seed_normalised_split_fund()
+    _amfi_serves(monkeypatch, _report(RAW))
+
+    amfi_sync.backfill_single_chunk(D(2026, 8, 10), D(2026, 9, 5))
+    assert db.normalize_nav_splits() == 0, "the chunk gave the normaliser no new event"
+    after = _navs(SPLIT_FUND)
+
+    for d, nav in before.items():
+        assert after[d] == pytest.approx(nav), f"{d} was rewritten"
+    # Missing, and AMFI's raw figure sits ~10x from the stored NAV on both sides: inserting
+    # it would plant two artificial splits. Left out, the same as the restatement does.
+    assert D(2026, 9, 2) not in after
+
+
+def test_a_backfill_into_empty_history_keeps_a_real_split_for_the_normaliser(db_con, monkeypatch):
+    """The guard must not mistake a real split for a scaled neighbour. Walking backwards, the
+    older chunk's last pre-split day meets the stored post-split day on one side only -- the
+    shape of a real split -- and must go in, or the whole pre-split history would be lost."""
+    _seed([SPLIT_FUND], [])
+    split = D(2026, 9, 4)
+    _amfi_serves(monkeypatch, _report([r for r in RAW if r[1] >= split]))
+    amfi_sync.backfill_single_chunk(split, D(2026, 9, 5))
+    _amfi_serves(monkeypatch, _report([r for r in RAW if r[1] < split]))
+    amfi_sync.backfill_single_chunk(D(2026, 8, 10), split - datetime.timedelta(days=1))
+
+    assert set(_navs(SPLIT_FUND)) == {r[1] for r in RAW}
+    assert db.normalize_nav_splits() > 0
+    assert _navs(SPLIT_FUND)[D(2026, 9, 1)] == pytest.approx(10.04, abs=1e-3)
+
+
+def test_a_backfill_applies_a_small_correction_but_not_a_large_one(db_con, monkeypatch):
+    _seed([400001, 400002], [(400001, D(2026, 9, 10), 100.0), (400002, D(2026, 9, 10), 100.0)])
+    _amfi_serves(monkeypatch, _report([(400001, D(2026, 9, 10), 101.0), (400002, D(2026, 9, 10), 107.53)]))
+
+    amfi_sync.backfill_single_chunk(D(2026, 9, 10), D(2026, 9, 10))
+
+    assert _navs(400001)[D(2026, 9, 10)] == pytest.approx(101.0), "a 1% restatement is applied"
+    assert _navs(400002)[D(2026, 9, 10)] == pytest.approx(100.0), "a 7.5% difference is left alone"
+
+
+def test_a_backfill_fills_missing_days_of_unsplit_history(db_con, monkeypatch):
+    _seed([400003], [(400003, D(2026, 9, 1), 100.0), (400003, D(2026, 9, 4), 101.0)])
+    _amfi_serves(monkeypatch, _report([(400003, D(2026, 9, d), 100.0 + (d - 1) / 3) for d in range(1, 5)]))
+
+    amfi_sync.backfill_single_chunk(D(2026, 9, 1), D(2026, 9, 4))
+
+    assert sorted(_navs(400003)) == [D(2026, 9, d) for d in range(1, 5)]
+
+
 # --- dry run, persistence, failure --------------------------------------------------------
 
 

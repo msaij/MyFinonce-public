@@ -6,6 +6,7 @@ is purely the HTTP surface over them, plus the new SSE log stream (app_logging.p
 
 import asyncio
 import json
+import time
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
@@ -41,8 +42,9 @@ def get_status() -> dict:
             "ter_sync_history": amfi_sync.get_ter_sync_history(),
             "cost_coverage": db.get_cost_data_coverage(),
             # The same coverage over schemes still publishing NAVs -- the figure that means
-            # something; cost_coverage above divides by every scheme ever listed.
-            "live_coverage": coverage.live_scheme_coverage(),
+            # something; cost_coverage above divides by every scheme ever listed. Includes how
+            # many have the expected trading day's NAV, the honest measure of freshness.
+            "live_coverage": coverage.live_scheme_coverage(expected),
             # The sync job running now (full refresh, NAV, TER or catch-up, from any trigger)
             # and each kind's last run, which survives restarts.
             "sync_job": amfi_sync.get_sync_job_status(),
@@ -54,6 +56,11 @@ def get_status() -> dict:
             "backfill_progress": amfi_sync.get_backfill_progress(),
             "ter_portal_url": amfi_sync.TER_PORTAL_PAGE_URL,
             "enable_sync_daemon": settings.enable_sync_daemon,
+            # Read last, after the queries above, so their time is not mistaken for skew. The
+            # page measures the server's clock against the browser's with it: elapsed times and
+            # "next run in" follow the server, whose clock also drives the schedule, and a
+            # Docker VM clock that drifted while the computer slept is shown, not hidden.
+            "server_time": time.time(),
         }
     )
 

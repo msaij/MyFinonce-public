@@ -97,6 +97,9 @@ export interface PositionFlags {
   no_day_change?: boolean;
 }
 
+/** How a fund's "Earning now" rate is read off its NAVs. */
+export type EarningNowMethod = "accrual" | "trend" | "trailing";
+
 export interface Position {
   [key: string]: unknown;
   scheme_code: number;
@@ -130,11 +133,18 @@ export interface Position {
   day_base?: number;
   /** The NAV date the 1D move starts from: the day before latest_date, or earlier after a gap. */
   prev_nav_date?: string | null;
-  /** Last 30 days of NAV growth, annualised; null for equity funds and funds under 30 days old. */
+  /** What the fund earns at today's rates, annualised (see earning_now_method); null for
+   *  equity funds and funds younger than their window. */
   earning_now_pct?: number | null;
   earning_now_per_day?: number | null;
-  /** The NAV date the 30-day window starts at. */
+  /** How the rate was read: "accrual" = the interest in its weekend NAV moves (liquid and
+   *  overnight funds), "trend" = a line through 60 days of NAVs (arbitrage funds),
+   *  "trailing" = 30 days of NAV growth (everything else). */
+  earning_now_method?: EarningNowMethod | null;
+  /** The span the rate was read from: the first weekend day to the last for "accrual",
+   *  the first NAV date to the latest otherwise. */
   earning_now_from?: string | null;
+  earning_now_to?: string | null;
   /** Set when another fund held in the same SEBI category earns noticeably more. */
   earning_now_behind?: { pp: number; than: string; rupees_per_year: number } | null;
   /** Selling the whole holding at the latest NAV: what you would receive (after STT). */
@@ -194,14 +204,15 @@ export interface HoldingsKpis {
   /** Your gain minus what the same cash, on the same dates, would have made in the peers. */
   gain_vs_peers?: number | null;
   peer_gain?: number | null;
-  /** What the money earns at today's rates: the value-weighted last-30-day NAV growth,
-   *  annualised, over cash-like and debt funds (equity has no meaningful monthly rate). */
+  /** What the money earns at today's rates: the funds' days weighted by value and compounded
+   *  to a year, over cash-like and debt funds (equity has no meaningful monthly rate). */
   earning_now_pct?: number | null;
   /** That rate on today's value, in rupees a day. */
   earning_now_per_day?: number | null;
   /** Share of the portfolio's value the rate covers. */
   earning_now_coverage_pct?: number | null;
-  earning_now_days?: number;
+  /** Days each method looks back over. */
+  earning_now_windows?: Record<EarningNowMethod, number>;
   /** Selling everything at the latest NAVs: received, STT, and profit (estimated funds only). */
   sell_now_value?: number | null;
   sell_now_stt?: number | null;

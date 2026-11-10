@@ -50,6 +50,15 @@ export function setAdminToken(token: string): void {
   sessionStorage.setItem(ADMIN_TOKEN_KEY, token);
 }
 
+/** Forgets the token for this tab, so a shared screen can be left signed out of admin writes. */
+export function clearAdminToken(): void {
+  try {
+    sessionStorage.removeItem(ADMIN_TOKEN_KEY);
+  } catch {
+    // Storage unavailable: nothing was stored either.
+  }
+}
+
 export async function extractErrorMessage(res: Response): Promise<string> {
   const body = await res.text().catch(() => "");
   if (body) {

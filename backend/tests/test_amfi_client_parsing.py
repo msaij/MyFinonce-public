@@ -288,11 +288,22 @@ def test_provenance_does_not_change_which_signal_wins():
 
 
 class _FakeResponse:
-    def __init__(self, body, status=200):
+    """`headers` empty means a close-delimited body, as AMFI would send without
+    Content-Length. Read in small pieces, as read_body reads a real socket."""
+
+    def __init__(self, body, status=200, headers=None, piece=7):
         self.body, self.status = body, status
+        self.headers = headers or {}
+        self._raw, self._pos, self._piece = body.encode(), 0, piece
 
     def read(self):
         return self.body.encode()
+
+    def read1(self, n=-1):
+        size = min(self._piece, n) if n > 0 else self._piece
+        out = self._raw[self._pos:self._pos + size]
+        self._pos += len(out)
+        return out
 
     def __enter__(self):
         return self
@@ -343,6 +354,58 @@ def test_one_failed_scheme_type_fails_the_whole_bulk_download(monkeypatch):
                          3: _REPORT_HEAD})
     assert AmfiClient().download_bulk_historical_report(
         datetime.date(2026, 9, 20), datetime.date(2026, 9, 24)) is None
+
+
+_ROW_A = "111111;Fund A;Direct;Growth;INF1;-;10.5;24-Sep-2026\n"
+
+
+def _serve_one(monkeypatch, response):
+    import urllib.request
+
+    monkeypatch.setattr(urllib.request, "urlopen", lambda req, context=None, timeout=None: response)
+
+
+def test_a_body_shorter_than_its_content_length_is_refused(monkeypatch):
+    """read1() returns b"" when the connection closes early instead of raising, as read()
+    did, so the length has to be checked by hand. Accepted, a cut-off chunk merges a prefix
+    and is checkpointed done with the rest of its range missing for good."""
+    body = _REPORT_HEAD + _ROW_A
+    _serve_one(monkeypatch, _FakeResponse(body, headers={"Content-Length": str(len(body.encode()) + 500)}))
+    assert AmfiClient().download_daily_report() is None
+
+
+def test_a_close_delimited_body_cut_mid_row_is_refused(monkeypatch):
+    """Without Content-Length the body ends when the connection does; a cut lands mid-row."""
+    _serve_one(monkeypatch, _FakeResponse(_REPORT_HEAD + _ROW_A + "222222;Fund B;Reg"))
+    assert AmfiClient().download_daily_report() is None
+
+
+def test_a_complete_body_passes_with_or_without_content_length(monkeypatch):
+    body = _REPORT_HEAD + _ROW_A + "333333;Fund C;Direct Plan;Growth Option;INF3;;11.3022;\n"
+    _serve_one(monkeypatch, _FakeResponse(body))
+    assert AmfiClient().download_daily_report() == body
+    _serve_one(monkeypatch, _FakeResponse(body, headers={"Content-Length": str(len(body.encode()))}))
+    assert AmfiClient().download_daily_report() == body
+
+
+def test_a_body_that_trickles_in_hits_the_deadline(monkeypatch):
+    """The socket timeout bounds each read, not the download: a body arriving a few bytes
+    inside every timeout never ended, and the job waiting on it held every other sync off."""
+    from app import amfi_client
+
+    clock = iter(range(0, 10_000, 30))
+    monkeypatch.setattr(amfi_client.time, "monotonic", lambda: next(clock))
+
+    class Trickle:
+        headers: dict = {}
+
+        def read1(self, n=-1):
+            return b"x"
+
+    import pytest
+
+    with pytest.raises(TimeoutError, match="still downloading after 180s"):
+        amfi_client.read_body(Trickle(), amfi_client.DAILY_DOWNLOAD_DEADLINE_SECONDS, "NAVAll.txt")
 
 
 def test_a_single_isin_column_layout_still_works():

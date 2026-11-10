@@ -8,6 +8,7 @@ from app.db import fund_list
 from app.db import queries as db
 from app.schemas.overview import OverviewStats, PulseKpis
 from app.services import leaders as leaders_service
+from app.services import market
 
 router = APIRouter(prefix="/api/overview", tags=["overview"])
 
@@ -40,25 +41,33 @@ def pulse_kpis(
     option_type: str = "All Options",
 ) -> PulseKpis:
     """The headline tiles, over the whole market for the window -- deliberately independent
-    of the Leaders tab's own asset-class and category filters, which used to move them."""
-    df = db.get_advanced_leaders_dataframe(plan_type=params.plan_type(plan_type), option_type=params.option_type(option_type),
-                                           start_date=params.window_date(start_date, "start_date"),
-                                           end_date=params.window_date(end_date, "end_date"))
+    of the Leaders tab's own asset-class and category filters, which used to move them.
+
+    From the same cached ranking the Leaders tab reads (services.market.ranked_market).
+    Breadth, medians and the leading category count each fund once; the breadth and median
+    tiles lead with equity (`headline`), every class is in `by_asset_class`."""
+    plan = params.plan_type(plan_type)
+    df = market.ranked_market(params.window_date(start_date, "start_date"), params.window_date(end_date, "end_date"),
+                              plan, params.option_type(option_type), "1Y")
     exclusions = dict(df.attrs.get("exclusions", {}))
     window = dict(df.attrs.get("window", {}))
     res = leaders_service.build_leaders_dataset(df)
-    rows = res["rows"]
-    returns = rows["period_return_pct"] if not rows.empty else None
+    pool = market.one_row_per_fund(res["rows"], plan)
+    b = market.market_breadth(pool)
+    leading, lagging = leaders_service.category_extremes(pool)
+    whole = b["market"]
     return PulseKpis(
-        ranked_funds=res["total_funds"],
-        advancers=res["advancers"],
-        decliners=res["decliners"],
-        unchanged=int((returns == 0).sum()) if returns is not None else 0,
-        median_return=sanitize_floats(res["market_median_return"]),
-        mean_return=sanitize_floats(float(returns.mean())) if returns is not None and len(returns) else None,
+        ranked_funds=whole["funds"],
+        advancers=whole["advancers"],
+        decliners=whole["decliners"],
+        unchanged=whole["unchanged"],
+        median_return=sanitize_floats(whole["median_return"]),
+        mean_return=sanitize_floats(whole["mean_return"]),
+        headline=sanitize_floats(b["headline"]),
+        by_asset_class=sanitize_floats(b["by_asset_class"]),
         top_alpha=sanitize_floats(res["top_alpha"]),
-        leading_category=sanitize_floats(res["leading_category"]),
-        lagging_category=sanitize_floats(res["lagging_category"]),
+        leading_category=sanitize_floats(leading),
+        lagging_category=sanitize_floats(lagging),
         excluded_partial_window=exclusions.get("partial_window", 0),
         excluded_idcw=exclusions.get("idcw", 0),
         first_nav_date=window.get("first_nav_date"),

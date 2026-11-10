@@ -8,6 +8,17 @@
 # line keeps the existing volume attached no matter where the repo is checked out.
 name: indian-mutual-funds
 
+# Rotated container logs for the app services. The json-file default grows without bound,
+# and one entry torn by the unclean shutdown on 2026-10-30 left `docker logs` (and every
+# --since query) stopping there for the following ten days, although the lines were still
+# being written. Rotation caps the size and moves new lines into fresh files. Not applied
+# to postgres: changing its config recreates the database container.
+x-app-logging: &app-logging
+  driver: json-file
+  options:
+    max-size: "20m"
+    max-file: "5"
+
 services:
   # PostgreSQL -- replaced SQLite on 2026-09-12. The move was NOT about data
   # volume (SQLite handles 7M rows fine); it was about this app's access
@@ -94,6 +105,7 @@ services:
       dockerfile: Dockerfile
     container_name: mf_backend
     restart: unless-stopped
+    logging: *app-logging
     ports:
       # Loopback only. The holdings ledger (/api/holdings) is the owner's
       # personal financial data and has no login in front of it -- publishing
@@ -175,6 +187,7 @@ services:
       # see frontend/Dockerfile's own ENV BACKEND_URL line and comment.
     container_name: mf_frontend
     restart: unless-stopped
+    logging: *app-logging
     ports:
       # Loopback only, for the same reason as the backend's port.
       - "127.0.0.1:3000:3000"

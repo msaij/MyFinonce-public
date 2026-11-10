@@ -14,12 +14,14 @@ from __future__ import annotations
 
 import datetime
 import logging
+from collections import defaultdict
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 import pandas as pd
 import psycopg
 from psycopg import sql
 
+from app.core.cache import cached
 from app.db.connection import fetchdf, get_connection
 from app.db.queries import format_scheme_display_name
 
@@ -228,6 +230,36 @@ def navs_on_or_before(on: Dict[int, datetime.date]) -> Dict[int, Tuple[datetime.
     return {int(r[0]): (r[1], float(r[2])) for r in rows}
 
 
+def nav_windows(windows: Dict[int, Tuple[datetime.date, datetime.date]]) -> Dict[int, List[Tuple[datetime.date, float]]]:
+    """For each scheme, its (date, NAV) points from `lo` to `hi` in date order, led by its
+    last NAV before `lo` when there is one: that point is the base of the first move in the
+    window, and its presence says the fund is older than the window."""
+    items = [(int(c), lo, hi) for c, (lo, hi) in windows.items() if lo is not None and hi is not None]
+    if not items:
+        return {}
+    with get_connection() as con:
+        rows = con.execute(
+            """
+            SELECT q.code, n.nav_date, n.nav
+            FROM unnest(%s::bigint[], %s::date[], %s::date[]) AS q(code, lo, hi)
+            CROSS JOIN LATERAL (
+                (SELECT nav_date, nav FROM nav_history
+                 WHERE scheme_code = q.code AND nav_date < q.lo
+                 ORDER BY nav_date DESC LIMIT 1)
+                UNION ALL
+                (SELECT nav_date, nav FROM nav_history
+                 WHERE scheme_code = q.code AND nav_date BETWEEN q.lo AND q.hi)
+            ) n
+            ORDER BY q.code, n.nav_date
+            """,
+            ([c for c, _, _ in items], [lo for _, lo, _ in items], [hi for _, _, hi in items]),
+        ).fetchall()
+    out: Dict[int, List[Tuple[datetime.date, float]]] = defaultdict(list)
+    for code, day, nav in rows:
+        out[int(code)].append((day, float(nav)))
+    return dict(out)
+
+
 def previous_nav_dates(latest: Dict[int, datetime.date]) -> Dict[int, datetime.date]:
     """For each scheme, the NAV date just before the given (latest) one: the start of the
     move the 1D column reports. Usually the day before; after a holiday or a fund that
@@ -250,6 +282,37 @@ def previous_nav_dates(latest: Dict[int, datetime.date]) -> Dict[int, datetime.d
             ([c for c, _ in pairs], [d for _, d in pairs]),
         ).fetchall()
     return {int(r[0]): r[1] for r in rows}
+
+
+def category_reached_dates(codes: Sequence[int]) -> Dict[int, datetime.date]:
+    """For each scheme, the newest NAV date at least half of the live schemes in its AMFI
+    category have published: the date the category as a whole has reached. A fund behind
+    it is late; a weekday its category has not reached is a market holiday. Half rather
+    than any one scheme because a few publish on odd days (14 arbitrage funds put out a NAV
+    for Saturday 31 Oct 2026). Empty while summary_table is missing or being rebuilt."""
+    codes = sorted(set(int(c) for c in codes))
+    if not codes:
+        return {}
+    try:
+        with get_connection() as con:
+            rows = con.execute(
+                """
+                SELECT h.scheme_code, c.reached
+                FROM summary_table h
+                JOIN (
+                    SELECT category, percentile_disc(0.5) WITHIN GROUP (ORDER BY latest_date DESC) AS reached
+                    FROM summary_table
+                    WHERE is_active AND category IN (SELECT category FROM summary_table WHERE scheme_code = ANY(%s))
+                    GROUP BY category
+                ) c ON c.category = h.category
+                WHERE h.scheme_code = ANY(%s)
+                """,
+                (codes, codes),
+            ).fetchall()
+    except (psycopg.errors.UndefinedTable, psycopg.errors.UndefinedColumn) as e:
+        logger.warning("summary_table unavailable for category NAV dates (%s)", e)
+        return {}
+    return {int(r[0]): r[1] for r in rows if r[1] is not None}
 
 
 SCHEME_META_COLUMNS = (
@@ -562,28 +625,43 @@ def category_ter_spread(groups: Sequence[Tuple[str, str]]) -> Dict[Tuple[str, st
 # --- Peer ranking (for insights) ----------------------------------------------------------
 
 def category_percentiles(codes: Sequence[int], column: str) -> Dict[int, Dict[str, Any]]:
-    """Each scheme's percentile rank (0 = worst, 100 = best) on `column` among
-    active schemes in the same category AND plan type, from summary_table."""
+    """Each scheme's percentile rank (0 = worst, 100 = best) on `column` among active schemes
+    in the same peer group, asset class and plan type -- the groups Leaders ranks in
+    (app.peer_ranking). This partitioned on AMFI's RAW category label, so one SEBI category
+    filed under AMFI's two label families was two peer groups, and a Nifty 50 index fund was
+    ranked among every index fund. Also returns the `peer_group` it was ranked in."""
     if column not in ("return_1y_pct", "return_3y_pct", "return_5y_pct"):
         raise ValueError(column)
     codes = sorted(set(int(c) for c in codes))
     if not codes:
         return {}
+    ranked = _peer_percentiles(column)
+    mine = ranked[ranked["scheme_code"].isin(codes)]
+    return {
+        int(r.scheme_code): {"value": float(r.r), "percentile": float(r.percent_rank) * 100.0, "peers": int(r.peers),
+                             "peer_group": r.peer_group}
+        for r in mine.itertuples(index=False)
+    }
+
+
+@cached(ttl=600)
+def _peer_percentiles(column: str) -> pd.DataFrame:
+    """Every active scheme's percent rank on `column` within its peer group: market data, the
+    same for every caller, so it is computed once per sync rather than per position."""
+    from app.classification import classify
+    from app.peer_ranking import percent_rank_among_peers
+
     with get_connection() as con:
-        rows = con.execute(
-            f"""
-            WITH peers AS (
-                SELECT scheme_code, category, plan_type, {column} AS r,
-                       percent_rank() OVER (PARTITION BY category, plan_type ORDER BY {column}) AS pr,
-                       count(*) OVER (PARTITION BY category, plan_type) AS n
-                FROM summary_table
-                WHERE is_active AND {column} IS NOT NULL
-            )
-            SELECT scheme_code, r, pr, n FROM peers WHERE scheme_code = ANY(%s)
-            """,
-            (codes,),
-        ).fetchall()
-    return {int(r[0]): {"value": float(r[1]), "percentile": float(r[2]) * 100.0, "peers": int(r[3])} for r in rows}
+        pool = fetchdf(con.execute(
+            f"""SELECT scheme_code, scheme_name, category, broad_category, plan_type, {column} AS r
+                FROM summary_table WHERE is_active AND {column} IS NOT NULL"""))
+    if pool.empty:
+        return pool
+    pool["scheme_code"] = pool["scheme_code"].astype(int)
+    pool["asset_class"] = [classify(c, b, n) for c, b, n in zip(pool["category"], pool["broad_category"], pool["scheme_name"])]
+    ranks = percent_rank_among_peers(pool, "r", pool["plan_type"].fillna(""))
+    return pool.assign(percent_rank=ranks["percent_rank"], peers=ranks["peers"])[
+        ["scheme_code", "r", "percent_rank", "peers", "peer_group"]]
 
 
 # --- Backup / restore ------------------------------------------------------------
