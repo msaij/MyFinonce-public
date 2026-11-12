@@ -391,11 +391,11 @@ function HoldingsContent() {
       },
       {
         key: "first_date", label: "Held for",
-        tooltip: "Time since your first purchase in this fund, up to its latest NAV date. Useful for exit loads, and for the holding periods that set how gains are taxed.",
+        tooltip: "Time since your first purchase in this fund, up to its latest NAV date, in calendar years, months and days: 2y 7m 27d. Useful for exit loads, and for the holding periods that set how gains are taxed.",
         sortValue: (r) => heldDays(r.first_date as string | null, r.latest_date as string | null),
         render: (r) => {
-          const days = heldDays(r.first_date as string | null, r.latest_date as string | null);
-          return days === null ? "-" : <span title={`First purchase ${formatDate(r.first_date as string)}`}>{heldForText(days)}</span>;
+          const text = heldForText(r.first_date as string | null, r.latest_date as string | null);
+          return text ? <span title={`First purchase ${formatDate(r.first_date as string)}`}>{text}</span> : "-";
         },
       },
     ],

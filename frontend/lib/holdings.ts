@@ -349,12 +349,31 @@ export function heldDays(firstDate: string | null | undefined, asOf: string | nu
   return Math.max(0, Math.round((b - a) / 86_400_000));
 }
 
-/** "18 days" / "5 months" / "2.3 years": the unit a person would say it in. */
-export function heldForText(days: number | null): string {
-  if (days === null) return "";
-  if (days < 60) return `${days} day${days === 1 ? "" : "s"}`;
-  if (days < 730) return `${Math.floor(days / (365.25 / 12))} months`;
-  return `${(days / 365.25).toFixed(1)} years`;
+/** Calendar years, months and days from the first purchase to the NAV date, in short form:
+ *  "27d", "7m 27d", "2y 7m 27d". Parts that are zero are left out ("1y", "5y 10d"). Months
+ *  are calendar months, so 15 Mar to 15 Oct is exactly "7m"; a purchase on the 31st reaches
+ *  its month mark on the last day of a shorter month (31 Jan to 28 Feb is "1m"). */
+export function heldForText(firstDate: string | null | undefined, asOf: string | null | undefined): string {
+  if (!firstDate || !asOf) return "";
+  const a = new Date(`${firstDate.slice(0, 10)}T00:00:00Z`);
+  const b = new Date(`${asOf.slice(0, 10)}T00:00:00Z`);
+  if (Number.isNaN(a.getTime()) || Number.isNaN(b.getTime())) return "";
+  if (b < a) return "0d";
+  // The date n whole months after the first purchase, its day clamped to the month's length.
+  const monthMark = (n: number): number => {
+    const y = a.getUTCFullYear();
+    const mi = a.getUTCMonth() + n;
+    const lastDay = new Date(Date.UTC(y, mi + 1, 0)).getUTCDate();
+    return Date.UTC(y, mi, Math.min(a.getUTCDate(), lastDay));
+  };
+  let months = (b.getUTCFullYear() - a.getUTCFullYear()) * 12 + (b.getUTCMonth() - a.getUTCMonth());
+  if (monthMark(months) > b.getTime()) months -= 1;
+  const days = Math.round((b.getTime() - monthMark(months)) / 86_400_000);
+  const parts: string[] = [];
+  if (months >= 12) parts.push(`${Math.floor(months / 12)}y`);
+  if (months % 12) parts.push(`${months % 12}m`);
+  if (days || parts.length === 0) parts.push(`${days}d`);
+  return parts.join(" ");
 }
 
 /** How long the money behind a gain has been invested: "~331 days" under a year, then

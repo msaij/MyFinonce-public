@@ -388,13 +388,34 @@ describe("Holdings table", () => {
     expect(positionBadges({ is_closed: false, flags: { regular_plan: false, stale_nav: false, split_adjusted: false, unpriced: true } })).toEqual(["No NAV"]);
   });
 
-  it("states the holding period in the unit a person would use", () => {
+  it("states the holding period as calendar years, months and days", () => {
     expect(heldDays("2026-09-15", "2026-09-24")).toBe(9);
-    expect(heldForText(1)).toBe("1 day");
-    expect(heldForText(45)).toBe("45 days");
-    expect(heldForText(200)).toBe("6 months");
-    expect(heldForText(1000)).toBe("2.7 years");
     expect(heldDays(null, "2026-09-24")).toBeNull();
+    const asOf = "2026-11-11";
+    expect(heldForText("2026-11-11", asOf)).toBe("0d");
+    expect(heldForText("2026-11-04", asOf)).toBe("7d");
+    expect(heldForText("2026-10-11", asOf)).toBe("1m");
+    expect(heldForText("2026-09-12", asOf)).toBe("1m 30d"); // 60 days: the old "1 months"
+    expect(heldForText("2026-08-26", asOf)).toBe("2m 16d");
+    expect(heldForText("2025-11-11", asOf)).toBe("1y");
+    expect(heldForText("2025-09-03", asOf)).toBe("1y 2m 8d");
+    expect(heldForText("2024-03-15", asOf)).toBe("2y 7m 27d");
+    expect(heldForText("2021-11-01", asOf)).toBe("5y 10d");
+    expect(heldForText("2026-03-15T00:00:00", "2026-10-15")).toBe("7m");
+  });
+
+  it("counts held-for months across month ends and leap days", () => {
+    expect(heldForText("2026-01-31", "2026-02-27")).toBe("27d");
+    expect(heldForText("2026-01-31", "2026-02-28")).toBe("1m");
+    expect(heldForText("2026-01-31", "2026-03-01")).toBe("1m 1d");
+    expect(heldForText("2024-02-29", "2025-02-28")).toBe("1y");
+    expect(heldForText("2023-12-20", "2024-01-05")).toBe("16d");
+  });
+
+  it("leaves held-for blank without both dates", () => {
+    expect(heldForText(null, "2026-11-11")).toBe("");
+    expect(heldForText("2026-11-01", undefined)).toBe("");
+    expect(heldForText("2026-11-12", "2026-11-11")).toBe("0d");
   });
 
   it("says how long the money behind a gain was invested", () => {
