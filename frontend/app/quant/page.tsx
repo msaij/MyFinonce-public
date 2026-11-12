@@ -231,10 +231,7 @@ function QuantAnalysisContent() {
 
   return (
     <AppShell>
-      <h1 className="mf-page-title">Quantitative MF Analysis</h1>
-      <p className="mf-page-caption">
-        Institutional-grade quantitative intelligence, risk-adjusted scoring (Sharpe, Sortino, Calmar), tail risk (empirical VaR & CVaR), CAPM regression against benchmarks, rolling risk regimes, and forward-looking Monte Carlo paths.
-      </p>
+      <h1 className="sr-only">Quantitative MF Analysis</h1>
       {result && result.coverage.n_trading_days < 252 && (
         <div className="mt-3">
           <Banner level="warning">Sharpe/CAGR/factor OLS are noisy below 1 year; treat as descriptive.</Banner>

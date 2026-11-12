@@ -540,8 +540,7 @@ export default function DataManagementPage() {
 
   return (
     <AppShell>
-      <h1 className="mf-page-title">Data Management & AMFI Synchronization</h1>
-      <p className="mf-page-caption">Monitor sync health, database storage, and official TER coverage -- and trigger on-demand sync from official AMFI portals.</p>
+      <h1 className="sr-only">Data Management & AMFI Synchronization</h1>
       {authRequired && !tokenConfigured && (
         <div className="mt-3">
           <Banner level="warning">Set ADMIN_TOKEN in .env (see .env.example). Writes fail closed until it is configured.</Banner>

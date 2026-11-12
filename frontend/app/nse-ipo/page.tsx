@@ -130,33 +130,9 @@ export default function NseIpoPage() {
 
   return (
     <AppShell hideDateRange>
-        <div className="flex flex-wrap items-start justify-between gap-4">
-          <div>
-            <h1 className="mf-page-title">NSE IPO</h1>
-            <p className="mf-page-caption">
-              Public issues on the National Stock Exchange: open for bidding now and coming up. Live from nseindia.com; click a company for its full issue
-              information, bid details and demand.
-            </p>
-          </div>
-          <div className="flex items-center gap-3">
-            {fetchedAt > 0 && (
-              <span className="text-xs" style={{ color: "var(--mf-muted)" }}>
-                Fetched {new Date(fetchedAt).toLocaleString("en-IN", { dateStyle: "medium", timeStyle: "short" })}
-              </span>
-            )}
-            <button
-              type="button"
-              onClick={refreshAll}
-              disabled={refreshing}
-              className="rounded-lg border px-3 py-1.5 text-xs font-semibold disabled:opacity-50"
-              style={{ borderColor: "var(--mf-border)", background: "var(--mf-card-bg)", color: "var(--mf-fg)" }}
-            >
-              {refreshing ? "Refreshing..." : "Refresh"}
-            </button>
-          </div>
-        </div>
+        <h1 className="sr-only">NSE IPO</h1>
 
-        <div className="mt-6 flex flex-wrap gap-2 border-b pb-2" style={{ borderColor: "var(--mf-border)" }}>
+        <div className="flex flex-wrap items-center gap-2">
           {TABS.map((t) => (
             <button
               key={t}
@@ -173,6 +149,22 @@ export default function NseIpoPage() {
               {counts[t] != null && <span className="ml-1.5 opacity-80">({counts[t]!.toLocaleString()})</span>}
             </button>
           ))}
+          <div className="ml-auto flex items-center gap-3">
+            {fetchedAt > 0 && (
+              <span className="text-xs" style={{ color: "var(--mf-muted)" }}>
+                Fetched {new Date(fetchedAt).toLocaleString("en-IN", { dateStyle: "medium", timeStyle: "short" })}
+              </span>
+            )}
+            <button
+              type="button"
+              onClick={refreshAll}
+              disabled={refreshing}
+              className="rounded-lg border px-3 py-1.5 text-xs font-semibold disabled:opacity-50"
+              style={{ borderColor: "var(--mf-border)", background: "var(--mf-card-bg)", color: "var(--mf-fg)" }}
+            >
+              {refreshing ? "Refreshing..." : "Refresh"}
+            </button>
+          </div>
         </div>
 
         <div className="mt-5 space-y-4">

@@ -111,11 +111,10 @@ function CompareContent() {
 
   return (
     <AppShell>
-      <h1 className="mf-page-title">Compare & Simulate</h1>
-      <p className="mf-page-caption">Compare mutual fund schemes side-by-side, then backtest the same funds together as a weighted portfolio.</p>
+      <h1 className="sr-only">Compare & Simulate</h1>
 
       {/* --- Shared fund selector --- */}
-      <div className="filter-box mt-4">
+      <div className="filter-box">
         <div className="mb-2 flex items-center justify-between">
           <span className="text-sm" style={{ color: "var(--mf-muted)" }}>
             Select up to {MAX_SCHEMES} funds -- shared by both tabs below.

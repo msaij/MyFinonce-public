@@ -469,10 +469,7 @@ function HoldingsContent() {
 
   return (
     <AppShell>
-      <h1 className="mf-page-title">Holdings</h1>
-      <p className="mf-page-caption">
-        Your own mutual fund portfolios, valued daily at official AMFI NAVs. Every figure traces back to a transaction you entered.
-      </p>
+      <h1 className="sr-only">Holdings</h1>
 
       <PortfolioBar pid={pid} onSelect={setPid} />
 

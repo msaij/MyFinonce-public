@@ -6,12 +6,14 @@ A self-hosted dashboard for Indian mutual funds, built on official AMFI data. Sc
 
 ## What's inside
 
-The left menu is grouped the same way as this list.
+The left menu is grouped the same way as this list. Pages carry no title of their own; the menu shows where you are.
+
+A bar across the top of every page holds the **market holiday tile**: a dot for the stock market right now (green trading, grey closed, red holiday, amber when the market trades but banks and settlement are shut, which is not a mutual-fund business day) and the next holiday on NSE's calendar. Hover over it for the next few closures.
 
 ### Calculator
 | Route | What it does |
 |---|---|
-| `/calculator` | **Calculator** — order of operations, brackets, powers and roots, phone-style percent, memory, history, and quick percentages and GST.<br>**EMI** — monthly instalment, total interest and the full schedule by calendar or financial year, with CSV export. Prepayments can be monthly, yearly, a yearly EMI step-up or one-time, and after each one you choose to reduce the tenure or the EMI. Charts show interest saved and the loan balance with and without prepayments. |
+| `/calculator` | **Calculator** — order of operations, brackets, powers and roots, phone-style percent, memory, history, and quick percentages and GST.<br>**EMI** — monthly instalment, total interest and the full schedule by calendar or financial year, with CSV export. Prepayments can be monthly, yearly, a yearly EMI step-up or one-time, and after each one you choose to reduce the tenure or the EMI. Charts show interest saved and the loan balance with and without prepayments.<br>The page's top bar also shows the USD → INR rate and IBJA's Gold 999 and Silver 999 rates. |
 
 ### Stock Market
 | Route | What it does |
@@ -34,13 +36,14 @@ The date range and the plan (Direct/Regular) and option (Growth/IDCW) filters ar
 ## Data sources
 
 - **AMFI** — daily NAVs and full NAV history (~27M rows since 2008), Total Expense Ratios as AMFI publishes them (four decimals), and fund-performance data (AUM, official benchmark returns, riskometer).
-- **NSE** — public-issue data, fetched live when you open the NSE IPO page and never saved.
+- **NSE** — public-issue data, fetched live when you open the NSE IPO page and never saved. Also the market holiday calendar (trading and settlement holidays), which the backend holds in memory for 12 hours and never writes to disk.
+- **IBJA** — the Calculator page's Gold 999 and Silver 999 benchmark rates, read by the backend from ibjarates.com and held in memory for 15 minutes.
 - **You** — Holdings transactions, stored only in your local database.
 - **USD → INR rate** — the Calculator page's rate tile is fetched by your browser, not the backend: from Coinbase (`api.coinbase.com`), falling back to ExchangeRate-API (`open.er-api.com`), about once a minute while the page is visible. Only the currency pair is requested, but like any website those providers see your IP address and browser.
 
 ## Privacy
 
-Everything runs on your machine. The backend and frontend listen on `127.0.0.1` only, because the Holdings ledger is personal financial data and there is no login. The database lives in a local Docker volume. NSE data and the basic calculator's history stay in memory in your browser tab. The EMI calculator's inputs are kept in your browser's localStorage (`mf.calculator.emi.v1`, no expiry) so a refresh keeps them; they never leave the browser, but any other app served from the same address and port can read them.
+Everything runs on your machine. The backend and frontend listen on `127.0.0.1` only, because the Holdings ledger is personal financial data and there is no login. The database lives in a local Docker volume. NSE IPO data and the basic calculator's history stay in memory in your browser tab; the holiday calendar and bullion rates stay in the backend's memory. The EMI calculator's inputs are kept in your browser's localStorage (`mf.calculator.emi.v1`, no expiry) so a refresh keeps them; they never leave the browser, but any other app served from the same address and port can read them.
 
 ## Stack
 

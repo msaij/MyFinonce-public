@@ -4,22 +4,30 @@ import { Suspense, useEffect, useState } from "react";
 import { usePathname } from "next/navigation";
 
 import { DateRangePicker } from "./DateRangePicker";
+import { HolidayTile } from "./HolidayTile";
 import { KeyboardShortcuts } from "./KeyboardShortcuts";
 import { Sidebar } from "./Sidebar";
 
 /**
- * Every page's frame: the left menu, the mutual-fund controls bar (Plan / Option / Window)
- * where a page uses them, and the page itself. At laptop width and above the menu is fixed
+ * Every page's frame: the left menu, the top bar (the market holiday tile on every page, and
+ * the mutual-fund controls -- Plan / Option / Window -- where a page uses them), and the page
+ * itself. Pages show no title of their own: the menu already says where you are, so each
+ * page's h1 is for screen readers only. At laptop width and above the menu is fixed
  * on the left; below that it becomes a drawer behind a menu button, so the page gets the
  * full width of a small screen.
  */
 export function AppShell({
   children,
   hideDateRange = false,
+  topBarEnd,
 }: {
   children: React.ReactNode;
+  /** More tiles for the right end of the top bar, before the controls (the Calculator page's
+   *  rate tiles), so a page's small tiles share one row with the holiday tile. */
+  topBarEnd?: React.ReactNode;
   /** For pages outside the mutual-fund analytics (NSE IPO, Calculator), where the NAV date window
-   *  means nothing: hides the controls bar, and with it the NAV freshness line. */
+   *  means nothing: hides the controls, and with them the NAV freshness line. The top bar and
+   *  its holiday tile stay. */
   hideDateRange?: boolean;
 }) {
   const [menuOpen, setMenuOpen] = useState(false);
@@ -54,13 +62,19 @@ export function AppShell({
           </button>
           <span className="font-bold tracking-tight">myFinonce</span>
         </div>
-        {!hideDateRange && (
-          <div className="flex justify-end border-b p-3" style={{ borderColor: "var(--mf-border)" }}>
-            <Suspense fallback={<div className="text-xs" style={{ color: "var(--mf-muted)" }}>Loading controls...</div>}>
-              <DateRangePicker />
-            </Suspense>
-          </div>
-        )}
+        <div className="flex flex-wrap items-center gap-3 border-b px-4 py-2.5 sm:px-6" style={{ borderColor: "var(--mf-border)" }}>
+          <HolidayTile />
+          {(topBarEnd || !hideDateRange) && (
+            <div className="ml-auto flex flex-wrap items-center justify-end gap-2">
+              {topBarEnd}
+              {!hideDateRange && (
+                <Suspense fallback={<div className="text-xs" style={{ color: "var(--mf-muted)" }}>Loading controls...</div>}>
+                  <DateRangePicker />
+                </Suspense>
+              )}
+            </div>
+          )}
+        </div>
         <main className="p-4 sm:p-6">{children}</main>
       </div>
     </div>

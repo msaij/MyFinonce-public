@@ -331,11 +331,10 @@ function ScreenerContent() {
 
   return (
     <AppShell>
-      <h1 className="mf-page-title">Mutual Fund Scheme Screener</h1>
-      <p className="mf-page-caption">Institutional screener for all mutual fund schemes using official AMFI 4-decimal data.</p>
+      <h1 className="sr-only">Mutual Fund Scheme Screener</h1>
 
       {/* --- KPI bar --- */}
-      <div className="mt-4 grid grid-cols-2 gap-4 md:grid-cols-4">
+      <div className="grid grid-cols-2 gap-4 md:grid-cols-4">
         <StatCard
           title="Matching Schemes"
           value={(kpis?.total_schemes ?? 0).toLocaleString()}

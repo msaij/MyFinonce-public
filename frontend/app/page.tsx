@@ -116,29 +116,17 @@ function OverviewContent() {
 
   return (
     <AppShell>
-      {/* --- Executive Header --- */}
-      <div className="flex flex-wrap items-center justify-between gap-4">
-        <div>
-          <h1 className="mf-page-title">Executive Market Overview & Alpha Intelligence</h1>
-          <p className="mf-page-caption">
-            How the mutual fund market moved, where the money is, and which funds are beating the funds they compete with.
-          </p>
-        </div>
-        <div className="flex items-center gap-2">
-          <span className="text-xs font-semibold" style={{ color: "var(--mf-muted)" }}>Active Filters:</span>
-          <span className="mf-pill mf-pill-neutral font-medium">Plan: {planType}</span>
-          <span className="mf-pill mf-pill-neutral font-medium">Option: {optionType}</span>
-        </div>
-      </div>
+      {/* No visible header: the top bar's Plan and Option boxes already show the filters. */}
+      <h1 className="sr-only">Executive Market Overview & Alpha Intelligence</h1>
 
       {/* --- Executive KPI Bar --- */}
       {(statsQ.error || kpisQ.error) && (
-        <div className="mt-4 space-y-2">
+        <div className="mb-4 space-y-2">
           <QueryStatus query={statsQ} what="market stats" />
           <QueryStatus query={kpisQ} what="headline figures for this window" />
         </div>
       )}
-      <div className="mt-4 grid grid-cols-2 gap-4 md:grid-cols-3 xl:grid-cols-6">
+      <div className="grid grid-cols-2 gap-4 md:grid-cols-3 xl:grid-cols-6">
         <StatCard
           title="Schemes publishing NAVs"
           value={stats ? stats.active_schemes.toLocaleString() : statsQ.isError ? "-" : "..."}
