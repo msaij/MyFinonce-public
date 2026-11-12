@@ -714,21 +714,13 @@ function HoldingsContent() {
                   />
                 ))}
               </div>
-              {(recentQ.data?.windows?.length ?? 0) > 0 && (
+              {(recentQ.data?.windows?.length ?? 0) > 0 && recentQ.data?.awaiting_funds && recentQ.data.latest_nav_date ? (
                 <p className="mt-1 text-xs" style={{ color: "var(--mf-muted)" }}>
-                  1-day change is the total of the 1D gain column in the Holdings table. The other tiles are the movement of the holdings
-                  over the last few business days, time-weighted, up to the newest NAV — so a liquid fund&apos;s weekend and holiday
-                  accrual is in them, and a weekend never makes up a window by itself. Money paid in during a window is not counted as a
-                  gain, though its stamp duty counts against the window, as it does against Total gain; the peers pay the same.{" "}
-                  {recentQ.data?.benchmark_name && !recentQ.data.benchmark_name.startsWith("Category blend")
-                    ? `On those tiles “peers” is your chosen benchmark, ${recentQ.data.benchmark_name}, over the same window.`
-                    : "On those tiles “peers” is the same window for the average fund in each of your funds’ SEBI categories, weighted like your portfolio."}
-                  {recentQ.data?.as_of ? ` NAVs as of ${formatDate(recentQ.data.as_of)}.` : ""}
-                  {recentQ.data?.awaiting_funds && recentQ.data.latest_nav_date
-                    ? ` ${recentQ.data.awaiting_funds} of your funds (${Math.round(recentQ.data.awaiting_value_pct ?? 0)}% of the money) have not published ${formatDate(recentQ.data.latest_nav_date)} yet; their move for it is added when AMFI does, and their peers skip it until then.`
-                    : ""}
+                  {recentQ.data.awaiting_funds} of your funds ({Math.round(recentQ.data.awaiting_value_pct ?? 0)}% of the money) have not
+                  published {formatDate(recentQ.data.latest_nav_date)} yet; their move for it is added when AMFI does, and their peers
+                  skip it until then.
                 </p>
-              )}
+              ) : null}
             </div>
           )}
 
