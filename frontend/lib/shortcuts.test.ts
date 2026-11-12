@@ -60,7 +60,7 @@ describe("keyboard navigation", () => {
     const letters = SHORTCUTS.map((s) => s.key);
     expect(new Set(letters).size).toBe(letters.length);
     expect(letters.some((l) => ["x", "f"].includes(l) || /\d/.test(l))).toBe(false);
-    expect(shortcutFor("/compare")).toBe("c");
+    expect(shortcutFor("/?tab=compare")).toBe("c");
     expect(shortcutFor("/nowhere")).toBeUndefined();
   });
 });

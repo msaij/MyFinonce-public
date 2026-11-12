@@ -20,7 +20,7 @@ export const SHORTCUTS: readonly { key: string; href: string; label: string }[] 
   { key: "o", href: "/", label: "Overview" },
   { key: "h", href: "/holdings", label: "Holdings" },
   { key: "s", href: "/screener", label: "Scheme Screener" },
-  { key: "c", href: "/compare", label: "Compare & Simulate" },
+  { key: "c", href: "/?tab=compare", label: "Compare & Simulate" },
   { key: "q", href: "/quant", label: "Quant Analysis" },
   { key: "d", href: "/admin", label: "Data Management" },
   { key: "k", href: "/calculator", label: "Calculator" },

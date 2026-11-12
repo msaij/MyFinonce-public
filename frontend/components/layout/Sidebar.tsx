@@ -42,7 +42,6 @@ const NAV_GROUPS: { title: string | null; items: NavItem[] }[] = [
       { href: "/", label: "Overview", icon: "overview" },
       { href: "/holdings", label: "Holdings", icon: "holdings" },
       { href: "/screener", label: "Scheme Screener", icon: "screener", also: ["/scheme/"] },
-      { href: "/compare", label: "Compare & Simulate", icon: "compare" },
       { href: "/quant", label: "Quant Analysis", icon: "quant", title: "Quantitative MF Analysis" },
       { href: "/admin", label: "Data Management", icon: "data" },
     ],

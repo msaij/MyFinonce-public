@@ -171,7 +171,8 @@ export function BacktestPanel({ selectedCodes, schemeNames, start, end }: Backte
     bench_code: benchmark === "scheme" && benchCode ? benchCode : undefined,
     stamp: stampDuty ? undefined : "off",
     exit_load: exitLoad > 0 ? exitLoad : undefined,
-  });
+    // Out of the URL once another tab opens; every input here is also kept in the filter store.
+  }, 0, { clearOnUnmount: true });
 
   // --- Request (debounced so typing an amount does not fire one run per keystroke) -------
   const request = useMemo(

@@ -390,7 +390,7 @@ export default function SchemeDossierPage() {
 
       <div className="mt-8 flex flex-wrap gap-4 border-t pt-4 text-sm" style={{ borderColor: "var(--mf-border)" }}>
         <Link href={`/quant?scheme_code=${code}`} style={{ color: "var(--mf-accent)" }}>Quant analysis</Link>
-        <Link href={`/compare?codes=${[code, paired].filter((c) => c !== null).join(",")}`} style={{ color: "var(--mf-accent)" }}>
+        <Link href={`/?tab=compare&codes=${[code, paired].filter((c) => c !== null).join(",")}`} style={{ color: "var(--mf-accent)" }}>
           Compare{paired !== null ? " with its twin" : ""}
         </Link>
         {profile.category && (

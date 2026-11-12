@@ -1,16 +1,18 @@
 "use client";
 
-/** The Overview: the headline tiles, then four tabs that each answer one question, from the
- *  whole market down to single funds. Each tab is its own component in components/overview/;
- *  this page holds what they share: the tiles, the URL-synced filters and the tab bar. */
+/** The Overview: the headline tiles, then tabs that each answer one question, from the whole
+ *  market down to single funds, ending with Compare & Simulate for funds you pick. Each tab is
+ *  its own component in components/overview/; this page holds what they share: the tiles, the
+ *  URL-synced filters and the tab bar. */
 
-import { Suspense, useState } from "react";
+import { Suspense, useEffect, useState } from "react";
 import { useQuery, keepPreviousData } from "@tanstack/react-query";
 import { useSearchParams } from "next/navigation";
 
 import { AppShell } from "@/components/layout/AppShell";
 import { AllFundsTab } from "@/components/overview/AllFundsTab";
 import { CategoriesTab } from "@/components/overview/CategoriesTab";
+import { CompareSimulateTab } from "@/components/overview/CompareSimulateTab";
 import { FundsTab } from "@/components/overview/FundsTab";
 import { DEFAULT_HORIZON, HORIZON_LABELS, MarketTab } from "@/components/overview/MarketTab";
 import { FormulaTooltip } from "@/components/shared/FormulaTooltip";
@@ -20,6 +22,7 @@ import { getOverviewStats, getPulseKpis } from "@/lib/api/overview";
 import { formatDate, formatSignedPct, toneOf, toneOfShown } from "@/lib/format";
 import { useUrlSync } from "@/lib/hooks";
 import {
+  type CompareSubTab,
   type FundsSubTab,
   type OverviewTab,
   VOL_LOOKBACKS,
@@ -29,6 +32,7 @@ import {
   formatCrore,
   formatPp,
   pickOption,
+  resolveCompareSubTab,
   resolveOverviewTab,
   windowDays,
 } from "@/lib/overview";
@@ -39,6 +43,7 @@ const MAIN_TABS: { id: OverviewTab; label: string; question: string }[] = [
   { id: "categories", label: "🔄 Categories", question: "Where leadership is moving between categories over the window, and every category's trailing record." },
   { id: "leaders", label: "🏆 Funds vs their peers", question: "Which funds are ahead of the funds they compete with over the window, and which fund houses are over a year." },
   { id: "funds", label: "📋 All Funds", question: "Every live scheme in one list." },
+  { id: "compare", label: "⚖️ Compare & Simulate", question: "Up to eight funds you pick: side by side over one common period, or run together as a portfolio." },
 ];
 
 export default function Home() {
@@ -57,6 +62,18 @@ function OverviewContent() {
   const { start, end, planType, optionType } = useDateRangeStore();
   const [activeMainTab, setActiveMainTab] = useState<OverviewTab>(initial.tab);
   const [fundsSubTab, setFundsSubTab] = useState<FundsSubTab>(initial.subTab);
+  const [compareSubTab, setCompareSubTab] = useState<CompareSubTab>(() =>
+    initial.tab === "compare" ? resolveCompareSubTab(searchParams.get("subTab")) : "compare",
+  );
+
+  // A link to another tab while the Overview is already open (F then C) changes the URL
+  // without remounting the page, so the tab follows it. The tab bar's
+  // own clicks write the same value back through useUrlSync, so this never undoes one.
+  const tabParam = searchParams.get("tab");
+  useEffect(() => {
+    const next = resolveOverviewTab(tabParam, null).tab;
+    setActiveMainTab((current) => (current === next ? current : next));
+  }, [tabParam]);
 
   // The filters a URL can carry. Values are kept only if they are one of the choices (pickOption).
   const [horizonChoice, setHorizonChoice] = useState(() => pickOption(searchParams.get("horizon"), HORIZON_LABELS, DEFAULT_HORIZON));
@@ -78,7 +95,12 @@ function OverviewContent() {
     broad_cat: broadCat !== "All Categories" ? broadCat : undefined,
     sub_cat: subCat !== "All Sub-Categories" ? subCat : undefined,
     // Only where it means something: written on every tab, it made "?tab=quadrant" ambiguous.
-    subTab: activeMainTab === "leaders" && fundsSubTab !== "alpha" ? fundsSubTab : undefined,
+    subTab:
+      activeMainTab === "leaders" && fundsSubTab !== "alpha"
+        ? fundsSubTab
+        : activeMainTab === "compare" && compareSubTab !== "compare"
+          ? compareSubTab
+          : undefined,
     vol_lookback: volLookback !== "1Y" ? volLookback : undefined,
   });
 
@@ -250,6 +272,16 @@ function OverviewContent() {
         />
       )}
       {activeMainTab === "funds" && <AllFundsTab planType={planType} optionType={optionType} />}
+      {activeMainTab === "compare" && (
+        <CompareSimulateTab
+          start={start}
+          end={end}
+          planType={planType}
+          optionType={optionType}
+          subTab={compareSubTab}
+          onSubTabChange={setCompareSubTab}
+        />
+      )}
     </AppShell>
   );
 }

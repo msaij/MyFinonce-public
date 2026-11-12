@@ -75,10 +75,18 @@ export function peerGroupLabel(
 }
 
 /** The Overview's tabs, in order, and the Funds tab's sub-tabs. */
-export const OVERVIEW_TABS = ["market", "categories", "leaders", "funds"] as const;
+export const OVERVIEW_TABS = ["market", "categories", "leaders", "funds", "compare"] as const;
 export type OverviewTab = (typeof OVERVIEW_TABS)[number];
 export const FUNDS_SUB_TABS = ["alpha", "laggard", "quadrant", "abs", "houses"] as const;
 export type FundsSubTab = (typeof FUNDS_SUB_TABS)[number];
+/** Compare & Simulate's two views. It was the /compare page, whose `tab=backtest` is this
+ *  tab's `subTab=backtest` now. */
+export const COMPARE_SUB_TABS = ["compare", "backtest"] as const;
+export type CompareSubTab = (typeof COMPARE_SUB_TABS)[number];
+
+export function resolveCompareSubTab(subTab: string | null | undefined): CompareSubTab {
+  return pickOption(subTab, COMPARE_SUB_TABS, "compare");
+}
 
 /** Tab ids from before the Overview was regrouped into Market, Categories and Funds (Nov
  *  2026), so old links and bookmarks still open the same panels. The quadrant was its own

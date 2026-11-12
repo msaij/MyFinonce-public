@@ -15,6 +15,7 @@ import {
   peerGroupLabel,
   periodLabel,
   pickOption,
+  resolveCompareSubTab,
   resolveOverviewTab,
   robustRange,
   windowDays,
@@ -75,6 +76,14 @@ describe("Overview tabs", () => {
   it("lets an old tab id win over a stale sub-tab, and falls back on anything unknown", () => {
     expect(resolveOverviewTab("quadrant", "laggard")).toEqual({ tab: "leaders", subTab: "quadrant" });
     expect(resolveOverviewTab("nonsense", "nonsense")).toEqual({ tab: "market", subTab: "alpha" });
+  });
+
+  it("opens Compare & Simulate, the old /compare page, on either of its views", () => {
+    expect(resolveOverviewTab("compare", "backtest").tab).toBe("compare");
+    expect(resolveCompareSubTab("backtest")).toBe("backtest");
+    expect(resolveCompareSubTab(null)).toBe("compare");
+    // A Funds sub-tab left in the URL opens Head-to-Head, not a blank view.
+    expect(resolveCompareSubTab("laggard")).toBe("compare");
   });
 });
 
