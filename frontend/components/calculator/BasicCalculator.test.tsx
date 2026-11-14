@@ -37,7 +37,8 @@ describe("BasicCalculator keys", () => {
   const display = () => container.querySelector('input[aria-label="Calculator expression"]') as HTMLInputElement;
   const expression = () => display().value;
   const keypad = (label: string) => container.querySelector(`button[aria-label="${label}"]`) as HTMLButtonElement;
-  const historyIsEmpty = () => (container.textContent ?? "").includes("Your calculations appear here");
+  /** True until "=" has run: the hint under the display changes once it holds a result. */
+  const equalsNotRun = () => !(container.textContent ?? "").includes("press Enter for =");
   /** Dispatches a keydown; true when nothing called preventDefault (the browser's own action runs). */
   const key = (target: EventTarget, k: string) => {
     let notPrevented = true;
@@ -55,7 +56,7 @@ describe("BasicCalculator keys", () => {
     expect(key(outside, "Escape")).toBe(true);
     expect(key(outside, "Delete")).toBe(true);
     expect(expression()).toBe("2+2");
-    expect(historyIsEmpty()).toBe(true);
+    expect(equalsNotRun()).toBe(true);
     // Digits typed while it has focus still reach the calculator.
     expect(key(outside, "5")).toBe(false);
     expect(expression()).toBe("2+25");
@@ -66,7 +67,7 @@ describe("BasicCalculator keys", () => {
     const seven = keypad("7");
     seven.focus();
     expect(key(seven, "Enter")).toBe(true);
-    expect(historyIsEmpty()).toBe(true);
+    expect(equalsNotRun()).toBe(true);
     // Escape inside the calculator still clears it.
     expect(key(seven, "Escape")).toBe(false);
     expect(expression()).toBe("");
@@ -82,7 +83,7 @@ describe("BasicCalculator keys", () => {
     });
     expect(expression()).toBe("7+3");
     key(input, "Enter");
-    expect(historyIsEmpty()).toBe(false);
+    expect(equalsNotRun()).toBe(false);
     // The same keys typed without focusing the display: 10×, not 7+3×.
     key(input, "*");
     expect(expression()).toBe("10×");
@@ -97,5 +98,19 @@ describe("BasicCalculator keys", () => {
     expect(notPrevented).toBe(false);
     // Whatever had focus outside lets go of it, so the next Enter is "=" again.
     expect(document.activeElement).toBe(document.body);
+  });
+
+  it("keys and pastes aimed at the notepad stay in the notepad", () => {
+    key(document.body, "7");
+    const notes = container.querySelector('textarea[aria-label="Notes"]') as HTMLTextAreaElement;
+    notes.focus();
+    for (const k of ["5", "+", "Enter", "Backspace", "Escape", "Delete"]) expect(key(notes, k)).toBe(true);
+    let notPrevented = true;
+    act(() => {
+      notPrevented = notes.dispatchEvent(new Event("paste", { bubbles: true, cancelable: true }));
+    });
+    expect(notPrevented).toBe(true);
+    expect(expression()).toBe("7");
+    expect(equalsNotRun()).toBe(true);
   });
 });

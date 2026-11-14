@@ -6,6 +6,7 @@ import { applyKey, applyKeyAt, asOperand, calculateNewCursor, evaluate, filterTy
 import { percentChange, percentOf, percentShare } from "@/lib/calculators/percent";
 import { GlobalNewsFeed } from "@/components/news/GlobalNewsFeed";
 import { NumInput, panel } from "./fields";
+import { Notepad } from "./Notepad";
 
 type Kind = "digit" | "op" | "fn" | "eq";
 
@@ -40,11 +41,6 @@ const KEYS: { label: string; kind: Kind; aria?: string }[] = [
 
 const KEYBOARD: Record<string, string> = { "*": "×", x: "×", X: "×", "/": "÷", "-": "−", "+": "+", "%": "%", "(": "(", ")": ")", ".": ".", "^": "^" };
 
-interface HistoryItem {
-  expr: string;
-  result: number;
-}
-
 /** A key or paste meant for something else on the page: already handled, typed while a
  *  dialog is open (the news preview), or aimed at the news feed beside the calculator,
  *  where Enter opens a story and Escape closes it rather than pressing "=" or "AC". */
@@ -55,12 +51,11 @@ function belongsElsewhere(e: Event): boolean {
 }
 
 /** A standard calculator: order of operations, powers and roots, brackets, phone-style percent,
- *  memory and a history. Nothing is kept once you leave the page. */
+ *  and memory. Nothing is kept once you leave the page, except the notepad beside it. */
 export function BasicCalculator() {
   const [expr, setExpr] = useState("");
   const [done, setDone] = useState(false); // the display holds a result just produced by "="
   const [error, setError] = useState<string | null>(null);
-  const [history, setHistory] = useState<HistoryItem[]>([]);
   const [memory, setMemory] = useState<number | null>(null);
   const [copied, setCopied] = useState(false);
   const [pasted, setPasted] = useState(false);
@@ -88,7 +83,6 @@ export function BasicCalculator() {
       setError(r.error || "Invalid expression");
       return;
     }
-    setHistory((h) => [{ expr: full, result: r.value }, ...h].slice(0, 30));
     setExpr(full);
     setDone(true);
     selectionRef.current = { start: full.length, end: full.length };
@@ -603,37 +597,11 @@ export function BasicCalculator() {
       </div>
 
       <div className="grid grid-cols-1 items-start gap-5 2xl:grid-cols-[minmax(0,22rem)_minmax(0,1fr)] xl:grid-cols-1">
-        {/* Left Column: Quick Percentages + History stacked (compact width) */}
+        {/* Left Column: Quick Percentages + Notes stacked (compact width) */}
         <div className="flex flex-col gap-5 w-full max-w-md">
           <QuickPercentages onUse={insertValue} />
 
-          {/* History */}
-          <div className="rounded-xl border p-4" style={panel}>
-            <div className="flex items-center justify-between">
-              <h3 className="text-sm font-bold">History</h3>
-              {history.length > 0 && (
-                <button type="button" onClick={() => setHistory([])} className="text-xs font-semibold hover:underline" style={{ color: "var(--mf-muted)" }}>
-                  Clear
-                </button>
-              )}
-            </div>
-            {history.length === 0 ? (
-              <p className="mt-2 text-xs" style={{ color: "var(--mf-muted)" }}>
-                Your calculations appear here; click one to reuse its result. Nothing is saved: history clears when you leave the page.
-              </p>
-            ) : (
-              <ul className="mt-2 max-h-[18rem] divide-y overflow-y-auto" style={{ borderColor: "var(--mf-border)" }}>
-                {history.map((h, i) => (
-                  <li key={`${h.expr}-${i}`}>
-                    <button type="button" onClick={() => insertValue(h.result)} className="w-full py-2 text-right hover:opacity-80" title="Use this result">
-                      <div className="break-all text-xs" style={{ color: "var(--mf-muted)" }}>{formatExpression(h.expr)}</div>
-                      <div className="font-semibold tabular-nums">= {formatNumber(h.result)}</div>
-                    </button>
-                  </li>
-                ))}
-              </ul>
-            )}
-          </div>
+          <Notepad />
         </div>
 
         {/* Right Column: Global Financial News Feed */}

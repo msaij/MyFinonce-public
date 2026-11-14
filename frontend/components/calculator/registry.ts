@@ -22,7 +22,7 @@ export const CALCULATORS: CalculatorDef[] = [
     id: "basic",
     label: "Calculator",
     icon: "🧮",
-    description: "Everyday arithmetic with brackets, percent and a running history.",
+    description: "Everyday arithmetic with brackets, percent and memory, with a notepad.",
     Component: BasicCalculator,
   },
   {

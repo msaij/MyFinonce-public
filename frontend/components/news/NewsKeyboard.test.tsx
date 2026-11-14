@@ -75,7 +75,8 @@ describe("calculator keys and the news feed beside it", () => {
     act(() => {
       target.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true }));
     });
-  const historyIsEmpty = () => (container.textContent ?? "").includes("Your calculations appear here");
+  /** True until "=" has run: the hint under the display changes once it holds a result. */
+  const equalsNotRun = () => !(container.textContent ?? "").includes("press Enter for =");
 
   it("Enter, digits and Escape aimed at the news UI do not drive the calculator", async () => {
     await act(async () => {
@@ -94,7 +95,7 @@ describe("calculator keys and the news feed beside it", () => {
     card.focus();
     press(card, "Enter");
     expect(expression()).toBe("2+2");
-    expect(historyIsEmpty()).toBe(true);
+    expect(equalsNotRun()).toBe(true);
 
     act(() => card.click());
     expect(document.querySelector('[role="dialog"]')).not.toBeNull();
@@ -108,7 +109,7 @@ describe("calculator keys and the news feed beside it", () => {
     press(document.activeElement ?? document.body, "Escape");
     expect(document.querySelector('[role="dialog"]')).toBeNull();
     expect(expression()).toBe("2+2");
-    expect(historyIsEmpty()).toBe(true);
+    expect(equalsNotRun()).toBe(true);
 
     // And the calculator still takes keys from the rest of the page.
     press(document.body, "5");
