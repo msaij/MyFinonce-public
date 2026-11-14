@@ -13,7 +13,7 @@ A bar across the top of every page holds the **market holiday tile**: a dot for 
 ### Calculator
 | Route | What it does |
 |---|---|
-| `/calculator` | **Calculator** — order of operations, brackets, powers and roots, phone-style percent, memory, history, and quick percentages and GST.<br>**EMI** — monthly instalment, total interest and the full schedule by calendar or financial year, with CSV export. Prepayments can be monthly, yearly, a yearly EMI step-up or one-time, and after each one you choose to reduce the tenure or the EMI. Charts show interest saved and the loan balance with and without prepayments.<br>The page's top bar also shows the USD → INR rate and IBJA's Gold 999 and Silver 999 rates. |
+| `/calculator` | **Calculator** — order of operations, brackets, powers and roots, phone-style percent, memory, and quick percentages and GST. A **Notes** box beside it saves itself in your browser as you type, with ten steps of undo and redo.<br>**EMI** — monthly instalment, total interest and the full schedule by calendar or financial year, with CSV export. Prepayments can be monthly, yearly, a yearly EMI step-up or one-time, and after each one you choose to reduce the tenure or the EMI. Charts show interest saved and the loan balance with and without prepayments.<br>The page's top bar also shows the USD → INR rate and IBJA's Gold 999 and Silver 999 rates. |
 
 ### Stock Market
 | Route | What it does |
@@ -23,11 +23,10 @@ A bar across the top of every page holds the **market holiday tile**: a dot for 
 ### Mutual Funds
 | Route | What it does |
 |---|---|
-| `/` | **Overview** — market pulse by asset class, fund houses scored against their peers, category matrix, alpha leaders and laggards, a risk-reward quadrant, category rotation, and an **All Funds** table of every scheme. |
+| `/` | **Overview** — market pulse by asset class, fund houses scored against their peers, category matrix, alpha leaders and laggards, a risk-reward quadrant, category rotation, an **All Funds** table of every scheme, and **Compare & Simulate**: up to eight funds side by side, plus SIP and lumpsum backtests (XIRR, CAGR, Sharpe, max drawdown). |
 | `/holdings` | **Holdings** — your own portfolios, entered transaction by transaction. Shows value, total gain and how long the money behind it has been invested, return since start, XIRR, recent windows against peers, allocation, risk, SIPs and goals. |
 | `/screener` | **Scheme Screener** — filter and rank the whole scheme universe, with CSV export. |
-| `/compare` | **Compare & Simulate** — funds side by side, plus SIP and lumpsum backtests (XIRR, CAGR, Sharpe, max drawdown). |
-| `/quant` | **Quantitative MF Analysis** — factor attribution, stress tests, fee drag, tail risk, rolling returns, Monte Carlo. |
+| `/quant` | **Quantitative MF Analysis** — one fund over the date window, in four tabs. **Summary**: where it stands among its peers (the Overview's ranking) and the key numbers. **Risk**: ratios, the worst fall and its recovery, daily loss thresholds, and how it came through past crises. **Versus benchmark**: beta, alpha, capture and, for equity funds, style tilts. **Costs**: expense ratio and Direct against Regular fee drag. IDCW plans are flagged, with a link to the Growth plan. |
 | `/admin` | **Data Management** — NAV and TER sync, historical backfill, live logs. |
 | `/scheme/[code]` | Single-fund page, reached from search and tables. |
 
