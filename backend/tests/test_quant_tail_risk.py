@@ -246,12 +246,8 @@ class TestQuantRESTEndpoints:
         assert data["scheme_code"] == 777777
         assert "scenarios" in data
         assert len(data["scenarios"]) == 3
-        assert "parametric_simulation" in data
+        assert "parametric_simulation" not in data  # the shock simulator left the fund page
         assert "figure" in data
-
-        sim = data["parametric_simulation"]
-        assert "total_return_impact_pct" in sim
-        assert "rupee_impact" in sim
 
     def test_tail_risk_endpoint_returns_200_and_tail_metrics(self, client):
         resp = client.get("/api/quant/777777/tail-risk")
@@ -260,7 +256,7 @@ class TestQuantRESTEndpoints:
 
         assert data["scheme_code"] == 777777
         assert "tail_risk" in data
-        assert "figures" in data
+        assert "figures" not in data  # the drawdown chart comes with the main analysis
 
         tail = data["tail_risk"]
         for key in (
@@ -274,10 +270,6 @@ class TestQuantRESTEndpoints:
             "sortino_ratio",
         ):
             assert key in tail
-
-        figs = data["figures"]
-        assert "drawdown" in figs
-        assert "distribution" in figs
 
     def test_endpoints_return_404_for_unknown_scheme(self, client):
         for path in ("/api/quant/999999/factors", "/api/quant/999999/stress-test", "/api/quant/999999/tail-risk"):

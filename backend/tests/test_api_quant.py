@@ -59,20 +59,12 @@ def test_quant_endpoint_strips_regression_points_from_the_response(client):
     assert body["benchmark"]["available"] is True
     assert "regression_points" not in body["benchmark"]["metrics"]
     assert "beta" in body["benchmark"]["metrics"]
-    assert body["figures"]["capm_regression"]["data"]  # the figure itself still has the points, just not raw
+    assert "capm_regression" not in body["figures"]  # the scatter chart is gone from the page
 
 
 def test_quant_endpoint_maps_service_error_to_422(client):
     resp = client.get("/api/quant/999999", params={"start_date": DATES[0].isoformat(), "end_date": DATES[-1].isoformat()})
     assert resp.status_code == 422
-
-
-def test_monte_carlo_endpoint_happy_path(client):
-    resp = client.get("/api/quant/111/monte-carlo", params={"start_date": DATES[10].isoformat(), "end_date": DATES[-1].isoformat()})
-    assert resp.status_code == 200
-    body = resp.json()
-    assert body["figure"]["data"]
-    assert 0.0 <= body["prob_profit_pct"] <= 100.0
 
 
 # --- /factors window contract (ported from the retired adversarial suites) -----------

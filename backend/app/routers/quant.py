@@ -50,28 +50,6 @@ def get_quant_analysis(
     return sanitize_floats(result)
 
 
-@router.get("/{scheme_code}/monte-carlo")
-def get_monte_carlo(
-    scheme_code: int,
-    start_date: Optional[datetime.date] = Query(None),
-    end_date: Optional[datetime.date] = Query(None),
-    start: Optional[datetime.date] = Query(None),
-    end: Optional[datetime.date] = Query(None),
-    seed: int = 42,
-) -> dict:
-    actual_start = start_date or start
-    actual_end = end_date or end
-    if not actual_start or not actual_end:
-        raise HTTPException(status_code=422, detail="Both start_date and end_date (or start and end) are required")
-    if actual_start > actual_end:
-        actual_start, actual_end = actual_end, actual_start
-
-    result = quant_service.get_monte_carlo(scheme_code, actual_start, actual_end, seed=seed)
-    if "error" in result:
-        raise HTTPException(status_code=422, detail=result["error"])
-    return sanitize_floats(result)
-
-
 @router.get("/{scheme_code}/factors")
 def get_factor_attribution(
     scheme_code: int,
@@ -168,18 +146,12 @@ def get_factor_attribution(
 
 
 @router.get("/{scheme_code}/stress-test")
-def get_stress_test(
-    scheme_code: int,
-    shock_market: float = Query(-0.15),
-    shock_size: float = Query(-0.05),
-    shock_value: float = Query(0.02),
-    shock_momentum: float = Query(-0.08),
-    is_percentage: Optional[bool] = Query(
-        None,
-        description="True if shocks are in percentage units (e.g. -15.0), False if decimal fractions (e.g. -0.15). If None, auto-detects.",
-    ),
-) -> dict:
-    from app import factor_model, quant_analytics, stress_testing
+def get_stress_test(scheme_code: int) -> dict:
+    """How the fund came through past market crises: its own fall, the benchmark's, and how
+    long it took to recover. A replay of what happened, from the fund's whole NAV history.
+    (The factor-shock simulator this endpoint also carried is gone from the fund page; the
+    Holdings risk panel keeps its own, through services/holdings_risk.)"""
+    from app import stress_testing
     from app.db import queries as db_queries
 
     profile, df_hist_raw = db_queries.get_scheme_profile(scheme_code)
@@ -188,37 +160,11 @@ def get_stress_test(
 
     stress_result = stress_testing.evaluate_historical_stress_scenarios(scheme_code, df_hist=df_hist_raw)
 
-    betas = None
-    try:
-        df_rets = quant_analytics.compute_daily_returns(df_hist_raw)
-        fund_rets = df_rets.set_index("nav_date")["daily_return"].dropna()
-        if len(fund_rets) >= 60:
-            fact_df = factor_model.get_indian_factor_returns(rf_daily=0.00025)
-            if not fact_df.empty and all(c in fact_df.columns for c in ("mkt_excess", "smb", "hml")):
-                attr = factor_model.compute_multivariate_factor_attribution(fund_rets, fact_df)
-                betas = attr.get("factor_betas")
-    except ValueError:
-        betas = None
-
-    shocks = {
-        "market": shock_market,
-        "size": shock_size,
-        "value": shock_value,
-        "momentum": shock_momentum,
-    }
-    sim = None
-    if betas:
-        sim = stress_testing.simulate_factor_shocks(betas, shocks, is_percentage=is_percentage)
-    else:
-        sim = {"unavailable": True, "code": "FACTORS_UNAVAILABLE"}
-
     response = {
         "scheme_code": scheme_code,
         "scheme_name": profile.get("display_name") or profile.get("scheme_name", ""),
         "category": profile.get("category", ""),
         "scenarios": stress_result["scenarios"],
-        "parametric_simulation": sim,
-        "parametric_available": bool(betas),
         "figure": stress_result["figure"],
     }
     return sanitize_floats(response)
@@ -267,11 +213,6 @@ def get_tail_risk(
     if not tail_metrics:
         raise HTTPException(status_code=422, detail="Insufficient trading days in selected window to compute tail risk metrics.")
 
-    figs = {
-        "drawdown": quant_service._drawdown_figure(df_fund),
-        "distribution": quant_service._distribution_figure(df_fund, tail_metrics.get("var_95_daily_pct", 0.0)),
-    }
-
     response = {
         "scheme_code": scheme_code,
         "scheme_name": profile.get("display_name") or profile.get("scheme_name", ""),
@@ -282,7 +223,6 @@ def get_tail_risk(
             "actual_end": cov_fund["actual_end"],
         },
         "tail_risk": tail_metrics,
-        "figures": figs,
     }
     return sanitize_floats(response)
 

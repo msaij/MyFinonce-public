@@ -4,21 +4,89 @@ prepare_fund_timeseries + compute_risk_adjusted_metrics +
 get_synthetic_category_benchmark + compute_benchmark_relative_metrics +
 compute_rolling_metrics into one response, and builds the actual Plotly
 figures server-side with plotly.graph_objects -- per the migration plan's
-charting philosophy ("reuse the Python, don't reimplement in JS"), which
-matters most here for the Monte Carlo fan chart's fill="tonexty" band
-pattern. The frontend just renders each figure's JSON as-is via PlotlyChart.
+charting philosophy ("reuse the Python, don't reimplement in JS"). The
+frontend just renders each figure's JSON as-is via PlotlyChart.
+
+The page's verdict is the fund's standing among its peer group, read from the
+same ranked market the Overview shows (peer_standing), so the two pages cannot
+disagree about a fund. It replaced a separate quadrant measured against a
+category average, with a hardcoded 15% volatility when that was missing.
 """
 
 import datetime
 from typing import Any, Dict, Optional
 
-import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
 
 from app import quant_analytics
+from app.classification import classify, is_equity_oriented, is_idcw
 from app.db import queries as db
-from app.services.quant_intelligence import generate_quantitative_intelligence
+from app.services import market
+from app.services.leaders import classify_quadrant
+
+
+def _num(v: Any) -> Optional[float]:
+    return None if v is None or pd.isna(v) else float(v)
+
+
+def peer_standing(scheme_code: int, start_date: datetime.date, end_date: datetime.date) -> Optional[Dict[str, Any]]:
+    """The fund's row in the Overview's ranked market for this window: its return against its
+    peer group's median, its volatility against theirs, and the quadrant those two give.
+    None when the fund is not ranked at all (no NAVs across the window). Inside the row,
+    the peer figures are None for a group under five funds and for an IDCW plan, which is
+    never ranked: its NAV falls by every payout."""
+    try:
+        ranked = market.ranked_market(start_date, end_date)
+    except Exception:  # noqa: BLE001 -- the rest of the analysis does not depend on the ranking
+        return None
+    if ranked.empty or "scheme_code" not in ranked.columns:
+        return None
+    hit = ranked[ranked["scheme_code"] == scheme_code]
+    if hit.empty:
+        return None
+    row = hit.iloc[0]
+    alpha, vol_gap = _num(row.get("cat_alpha_pct")), _num(row.get("vol_vs_peers_pct"))
+    peers = _num(row.get("peer_count"))
+    quartile = _num(row.get("quartile"))
+    return {
+        "peer_group": row.get("peer_group") if isinstance(row.get("peer_group"), str) else None,
+        "peer_count": int(peers) if peers is not None else None,
+        "period_return_pct": _num(row.get("period_return_pct")),
+        "peer_median_return_pct": _num(row.get("cat_median_return")),
+        "return_vs_peers_pp": alpha,
+        "vol_vs_peers_pct": vol_gap,
+        "quartile": int(quartile) if quartile is not None else None,
+        "peer_percentile": _num(row.get("peer_percentile")),
+        "quadrant": classify_quadrant(alpha, vol_gap) if alpha is not None and vol_gap is not None else None,
+    }
+
+
+def plan_facts(profile: Dict[str, Any]) -> Dict[str, Any]:
+    """What the page needs to know about the plan being analysed before it trusts the numbers.
+
+    is_idcw: every NAV-based figure counts a payout as a loss, so the page warns and points
+    at growth_twin_code, the same fund and plan with the Growth option.
+    factors_apply: the factor model is built from Indian equity indices and categories, so
+    on a debt, liquid or gold fund it explains nothing and is not shown."""
+    name, option, plan = profile.get("scheme_name"), profile.get("option_type"), profile.get("plan_type")
+    category, broad = profile.get("category"), profile.get("broad_category")
+    idcw = is_idcw(option, name)
+    twin: Optional[int] = None
+    if idcw and name:
+        for s in db.get_schemes_for_dropdown(search_term=name, limit=50):
+            if (s.get("scheme_code") != profile.get("scheme_code")
+                    and str(s.get("scheme_name") or "").strip().lower() == str(name).strip().lower()
+                    and s.get("plan_type") == plan and s.get("option_type") == "Growth"
+                    and not is_idcw(s.get("option_type"), s.get("scheme_name"))):
+                twin = int(s["scheme_code"])
+                break
+    return {
+        "is_idcw": idcw,
+        "growth_twin_code": twin,
+        "asset_class": classify(category, broad, name),
+        "factors_apply": is_equity_oriented(category, broad, name),
+    }
 
 
 def _fig(fig: go.Figure) -> dict:
@@ -66,33 +134,6 @@ def _cumulative_return_figure(df_fund: pd.DataFrame, fund_name: str, df_bench: p
     return _fig(fig)
 
 
-def _distribution_figure(df_fund: pd.DataFrame, var_95_daily_pct: float) -> dict:
-    daily_rets = df_fund["daily_return"].dropna() * 100.0
-    mu = daily_rets.mean()
-    sigma = daily_rets.std()
-    fig = go.Figure()
-    fig.add_trace(go.Histogram(
-        x=daily_rets.tolist(), nbinsx=40, histnorm="probability density", name="Empirical Returns",
-        marker_color="rgba(30, 58, 138, 0.65)", opacity=0.75,
-    ))
-    if sigma and sigma > 0:
-        x_norm = np.linspace(daily_rets.min(), daily_rets.max(), 200)
-        y_norm = (1.0 / (sigma * np.sqrt(2 * np.pi))) * np.exp(-0.5 * ((x_norm - mu) / sigma) ** 2)
-        fig.add_trace(go.Scatter(
-            x=x_norm.tolist(), y=y_norm.tolist(), mode="lines", name="Fitted Normal (Gaussian)",
-            line=dict(color="#EF4444", width=2.5, dash="dash"),
-        ))
-    fig.add_vline(x=0, line_color="#475569", line_width=1, line_dash="dot")
-    fig.add_vline(x=var_95_daily_pct, line_color="#EF4444", line_width=1.5, annotation_text="95% VaR", annotation_position="top left", annotation_font=dict(color="#DC2626", size=11))
-    fig.update_layout(
-        template="plotly_white", font=dict(color="#0F172A"),
-        xaxis_title="Daily Return (%)", yaxis_title="Probability Density",
-        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
-        margin=dict(l=10, r=10, t=20, b=10), height=400,
-    )
-    return _fig(fig)
-
-
 def _drawdown_figure(df_fund: pd.DataFrame) -> dict:
     fig = go.Figure()
     fig.add_trace(go.Scatter(
@@ -104,25 +145,6 @@ def _drawdown_figure(df_fund: pd.DataFrame) -> dict:
         template="plotly_white", font=dict(color="#0F172A"),
         xaxis_title="Date", yaxis_title="Drawdown (%)", yaxis=dict(ticksuffix="%", zeroline=True, zerolinecolor="black"),
         hovermode="x unified", hoversort="value descending", xaxis=dict(hoverformat="%d-%b-%Y"), margin=dict(l=10, r=10, t=20, b=10), height=380,
-    )
-    return _fig(fig)
-
-
-def _capm_regression_figure(reg_pts: Optional[pd.DataFrame], beta: float, r_squared: float, bench_label: str) -> Optional[dict]:
-    if reg_pts is None or reg_pts.empty:
-        return None
-    x_pts = (reg_pts["r_bench"] * 100.0)
-    y_pts = (reg_pts["r_fund"] * 100.0)
-    fig = go.Figure()
-    fig.add_trace(go.Scatter(x=x_pts.tolist(), y=y_pts.tolist(), mode="markers", name="Daily Observations", marker=dict(size=6, color="#1E3A8A", opacity=0.6)))
-    x_line = np.linspace(x_pts.min(), x_pts.max(), 100)
-    intercept = y_pts.mean() - beta * x_pts.mean()
-    y_line = beta * x_line + intercept
-    fig.add_trace(go.Scatter(x=x_line.tolist(), y=y_line.tolist(), mode="lines", name=f"Regression Fit (β={beta:.2f}, R²={r_squared:.2f})", line=dict(color="#059669", width=2.5)))
-    fig.update_layout(
-        template="plotly_white", font=dict(color="#0F172A"),
-        xaxis_title=f"{bench_label} Daily Return (%)", yaxis_title="Fund Daily Return (%)",
-        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1), margin=dict(l=10, r=10, t=20, b=10), height=400,
     )
     return _fig(fig)
 
@@ -150,24 +172,6 @@ def _rolling_figure(df_roll: pd.DataFrame, column: str, title_y: str, color: str
     if zero_line:
         fig.add_hline(y=0, line_dash="dash", line_color="#475569")
     fig.update_layout(template="plotly_white", font=dict(color="#0F172A"), yaxis_title=title_y, hovermode="x unified", hoversort="value descending", xaxis=dict(hoverformat="%d-%b-%Y"), height=360, margin=dict(l=10, r=10, t=20, b=10))
-    return _fig(fig)
-
-
-def _monte_carlo_figure(mc: Dict[str, Any]) -> dict:
-    days_x = mc["days"]
-    fig = go.Figure()
-    fig.add_trace(go.Scatter(x=days_x, y=mc["p95"], mode="lines", name="95th Percentile (Bull Case)", line=dict(color="rgba(5, 150, 105, 0.4)", width=1.5), hovertemplate="%{fullData.name}: <b>₹ %{y:,.2f}</b><extra></extra>"))
-    fig.add_trace(go.Scatter(x=days_x, y=mc["p75"], mode="lines", name="75th Percentile (Optimistic)", line=dict(color="rgba(5, 150, 105, 0.8)", width=1.5), fill="tonexty", fillcolor="rgba(5, 150, 105, 0.15)", hovertemplate="%{fullData.name}: <b>₹ %{y:,.2f}</b><extra></extra>"))
-    fig.add_trace(go.Scatter(x=days_x, y=mc["p50"], mode="lines", name="50th Percentile (Median Path)", line=dict(color="#2563EB", width=3), hovertemplate="%{fullData.name}: <b>₹ %{y:,.2f}</b><extra></extra>"))
-    fig.add_trace(go.Scatter(x=days_x, y=mc["p25"], mode="lines", name="25th Percentile (Conservative)", line=dict(color="rgba(220, 38, 38, 0.8)", width=1.5), fill="tonexty", fillcolor="rgba(37, 99, 235, 0.1)", hovertemplate="%{fullData.name}: <b>₹ %{y:,.2f}</b><extra></extra>"))
-    fig.add_trace(go.Scatter(x=days_x, y=mc["p5"], mode="lines", name="5th Percentile (Stress Test)", line=dict(color="rgba(220, 38, 38, 0.4)", width=1.5), fill="tonexty", fillcolor="rgba(220, 38, 38, 0.15)", hovertemplate="%{fullData.name}: <b>₹ %{y:,.2f}</b><extra></extra>"))
-    fig.add_hline(y=100000.0, line_dash="dash", line_color="#475569", annotation_text="Initial Capital (₹ 100,000)", annotation_font=dict(color="#0F172A", size=11))
-    fig.update_layout(
-        template="plotly_white", font=dict(color="#0F172A"),
-        xaxis_title="Forward Trading Days (1 Year = 252 Days)", yaxis_title="Projected Portfolio Value (₹)",
-        hovermode="x unified", hoversort="value descending", legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
-        margin=dict(l=10, r=10, t=20, b=10), height=450,
-    )
     return _fig(fig)
 
 
@@ -257,29 +261,10 @@ def get_quant_analysis(
         # rather than the base name every variant of the fund shares.
         "cumulative_return": _cumulative_return_figure(
             df_fund, profile.get("display_name") or profile["scheme_name"], df_bench, bench_label),
-        "distribution": _distribution_figure(df_fund, q_metrics.get("var_95_daily_pct", 0.0)) if q_metrics else None,
         "drawdown": _drawdown_figure(df_fund),
-        "capm_regression": _capm_regression_figure(b_metrics.get("regression_points") if b_metrics else None, b_metrics.get("beta", 1.0) if b_metrics else 1.0, b_metrics.get("r_squared", 0.0) if b_metrics else 0.0, bench_label),
         "capture": _capture_figure(b_metrics.get("up_market_capture_pct", 100.0), b_metrics.get("down_market_capture_pct", 100.0), b_metrics.get("capture_ratio", "-")) if b_metrics else None,
         "rolling_volatility": _rolling_figure(df_roll, "rolling_vol_ann", "Annualized Volatility (%)", "#2563EB", "<b>%{y:.4f}%</b><extra></extra>") if not df_roll.empty and len(df_roll) >= 2 else None,
-        "rolling_sharpe": _rolling_figure(df_roll, "rolling_sharpe", "Rolling Sharpe Ratio", "#10B981", "<b>%{y:.4f}</b><extra></extra>", zero_line=True) if not df_roll.empty and len(df_roll) >= 2 else None,
     }
-
-    cat_ret = b_metrics.get("benchmark_cagr_pct") if b_metrics else None
-    cat_vol = b_metrics.get("benchmark_vol_annualized_pct") if b_metrics else None
-
-    intelligence = generate_quantitative_intelligence(
-        metrics=q_metrics,
-        benchmark={
-            "label": bench_label,
-            "available": bool(b_metrics),
-            "metrics": b_metrics or None,
-        },
-        profile=profile,
-        gross_alpha_pct=gross_alpha_pct,
-        cat_median_ret=cat_ret,
-        cat_median_vol=cat_vol,
-    )
 
     return {
         "profile": profile,
@@ -299,43 +284,7 @@ def get_quant_analysis(
         },
         "gross_alpha_pct": gross_alpha_pct,
         "rolling_window": roll_window,
-        "intelligence": intelligence,
+        "peer_standing": peer_standing(scheme_code, start_date, end_date),
+        "plan": plan_facts(profile),
         "figures": figures,
-    }
-
-
-def get_monte_carlo(scheme_code: int, start_date: datetime.date, end_date: datetime.date, seed: int = 42) -> Dict[str, Any]:
-    profile, df_hist_raw = db.get_scheme_profile(scheme_code)
-    if not profile or df_hist_raw.empty:
-        return {"error": "Selected scheme has no recorded NAV history."}
-    df_fund, cov_fund = quant_analytics.prepare_fund_timeseries(df_hist_raw, start_date, end_date)
-    if df_fund.empty or not cov_fund.get("has_data", False):
-        return {"error": "No NAV records found for this scheme within the selected date window."}
-
-    returns = df_fund["daily_return"].dropna().values
-    mc = quant_analytics.run_monte_carlo_simulation(
-        latest_nav=float(profile.get("latest_nav", 10.0)), returns=returns,
-        n_simulations=500, n_days=252, initial_capital=100000.0, seed=seed,
-    )
-    if not mc:
-        return {"error": "Insufficient return records to calibrate Monte Carlo simulation."}
-
-    p25_val = round(float(mc["p25"][-1]), 2) if len(mc["p25"]) > 0 else float(mc["median_terminal"])
-    p75_val = round(float(mc["p75"][-1]), 2) if len(mc["p75"]) > 0 else float(mc["median_terminal"])
-    p5_val = round(float(mc["worst_case_p5"]), 2) if mc.get("worst_case_p5") is not None else None
-    p95_val = round(float(mc["best_case_p95"]), 2) if mc.get("best_case_p95") is not None else None
-    exp_term = round(float(mc["expected_terminal"]), 2) if mc.get("expected_terminal") is not None else None
-
-    return {
-        "prob_profit_pct": float(mc["prob_profit_pct"]),
-        "prob_beat_inflation_pct": float(mc["prob_beat_inflation_pct"]),
-        "prob_beat_12pct": float(mc["prob_beat_12pct"]),
-        "median_terminal": float(mc["median_terminal"]),
-        "expected_terminal": exp_term,
-        "var_95_capital": float(mc["var_95_capital"]),
-        "ci_90": [p5_val, p95_val],
-        "ci_50": [p25_val, p75_val],
-        "worst_case_p5": p5_val,
-        "best_case_p95": p95_val,
-        "figure": _monte_carlo_figure(mc),
     }

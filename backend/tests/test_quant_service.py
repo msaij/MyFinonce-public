@@ -90,13 +90,10 @@ class TestGetQuantAnalysis:
 
         figs = result["figures"]
         assert figs["cumulative_return"] is not None
-        assert figs["distribution"] is not None
         assert figs["drawdown"] is not None
-        assert figs["capm_regression"] is not None
         assert figs["capture"] is not None
         # 120-day fixture minus the 10-day slice-start comfortably clears the 30-day rolling window.
         assert figs["rolling_volatility"] is not None
-        assert figs["rolling_sharpe"] is not None
 
         _assert_json_safe(result["figures"])
         _assert_json_safe(metrics)
@@ -114,7 +111,6 @@ class TestGetQuantAnalysis:
         assert "error" not in result
         assert result["benchmark"]["available"] is False
         assert result["benchmark"]["unavailable_reason"]
-        assert result["figures"]["capm_regression"] is None
         assert result["figures"]["capture"] is None
         _assert_json_safe(result["figures"])
 
@@ -151,27 +147,41 @@ class TestGetQuantAnalysis:
         assert "error" in result
 
 
-class TestGetMonteCarlo:
-    def test_happy_path_returns_probabilities_and_a_json_safe_figure(self, db_con):
-        result = quant_service.get_monte_carlo(111, DATES[10], DATES[-1])
-        assert "error" not in result
-        assert 0.0 <= result["prob_profit_pct"] <= 100.0
-        assert result["median_terminal"] > 0
-        assert result["figure"]["data"]
-        _assert_json_safe(result["figure"])
+class TestPlanFactsAndPeerStanding:
+    def test_a_growth_equity_fund_needs_no_warning_and_gets_the_factor_model(self, db_con):
+        result = quant_service.get_quant_analysis(111, DATES[10], DATES[-1])
+        assert result["plan"] == {"is_idcw": False, "growth_twin_code": None, "asset_class": "Equity", "factors_apply": True}
+        # The verdict is the Overview's peer standing now; the prose generator is gone.
+        assert "intelligence" not in result
+        assert "peer_standing" in result
+        _assert_json_safe(result["peer_standing"])
 
-    def test_seed_is_deterministic(self, db_con):
-        r1 = quant_service.get_monte_carlo(111, DATES[10], DATES[-1], seed=7)
-        r2 = quant_service.get_monte_carlo(111, DATES[10], DATES[-1], seed=7)
-        assert r1["median_terminal"] == r2["median_terminal"]
-        assert r1["prob_profit_pct"] == r2["prob_profit_pct"]
+    def test_an_idcw_plan_is_flagged_and_pointed_at_its_growth_twin(self, monkeypatch):
+        twins = [
+            {"scheme_code": 9, "scheme_name": "Acme Bond Fund", "plan_type": "Direct", "option_type": "IDCW"},
+            {"scheme_code": 7, "scheme_name": "Acme Bond Fund", "plan_type": "Regular", "option_type": "Growth"},
+            {"scheme_code": 8, "scheme_name": "Acme Bond Fund Series 2", "plan_type": "Direct", "option_type": "Growth"},
+            {"scheme_code": 5, "scheme_name": "Acme Bond Fund", "plan_type": "Direct", "option_type": "Growth"},
+        ]
+        monkeypatch.setattr(quant_service.db, "get_schemes_for_dropdown", lambda **_: twins)
+        facts = quant_service.plan_facts({"scheme_code": 9, "scheme_name": "Acme Bond Fund", "plan_type": "Direct", "option_type": "IDCW",
+                                          "category": "Debt Scheme - Banking and PSU Fund", "broad_category": "Debt"})
+        assert facts["is_idcw"] is True
+        assert facts["growth_twin_code"] == 5  # same name and plan, Growth; not the Regular plan or another fund
+        assert facts["factors_apply"] is False  # the equity factor model says nothing about a debt fund
 
-    def test_insufficient_return_history_is_a_clean_error_not_a_crash(self, db_con):
-        # Scheme 444 has only 8 NAV rows (7 daily returns) -- below run_monte_carlo_simulation's
-        # own <10-returns guard.
-        result = quant_service.get_monte_carlo(444, DATES[0], DATES[7])
-        assert "error" in result
-
-    def test_unknown_scheme_is_a_clean_error(self, db_con):
-        result = quant_service.get_monte_carlo(999999, DATES[0], DATES[-1])
-        assert "error" in result
+    def test_peer_standing_reads_the_ranked_market_row(self, monkeypatch):
+        import pandas as pd
+        ranked = pd.DataFrame([
+            {"scheme_code": 1, "peer_group": "Flexi Cap Fund", "peer_count": 40, "period_return_pct": 12.0, "cat_median_return": 9.5,
+             "cat_alpha_pct": 2.5, "vol_vs_peers_pct": -8.0, "quartile": 1.0, "peer_percentile": 90.0},
+            {"scheme_code": 2, "peer_group": "Tiny Group", "peer_count": 3, "period_return_pct": 4.0, "cat_median_return": None,
+             "cat_alpha_pct": None, "vol_vs_peers_pct": None, "quartile": None, "peer_percentile": None},
+        ])
+        monkeypatch.setattr(quant_service.market, "ranked_market", lambda *a, **k: ranked)
+        ahead = quant_service.peer_standing(1, DATES[0], DATES[-1])
+        assert ahead["quadrant"] == "Ahead of peers, calmer"
+        assert ahead["return_vs_peers_pp"] == 2.5 and ahead["peer_count"] == 40 and ahead["quartile"] == 1
+        thin = quant_service.peer_standing(2, DATES[0], DATES[-1])
+        assert thin["quadrant"] is None and thin["return_vs_peers_pp"] is None and thin["peer_count"] == 3
+        assert quant_service.peer_standing(99, DATES[0], DATES[-1]) is None
