@@ -30,7 +30,6 @@ import {
   type AdminStatus,
   type AuditCheck,
   type SyncJobKind,
-  type SyncJobRecord,
   type SyncJobStatus,
 } from "@/lib/api/admin";
 import {
@@ -53,14 +52,22 @@ const EARLIEST_BACKFILL_YEAR = 2000;
 
 // Landing on "overview" (status/health at a glance), not the log -- an ops page should
 // answer "is everything OK?" before it shows a scrolling feed of everything that happened.
-const TABS = ["overview", "sync", "monitor", "reference"] as const;
+// Three tabs: what the data looks like, what to run (each job beside its last run), and the
+// log. The old Reference tab repeated the database figures and the schedule (one of its
+// schedule lines named a 00:20 TER job that no longer exists); its sources now sit beside
+// the job that reads each one, and its factor-proxy editor beside the other settings that write.
+const TABS = ["overview", "sync", "monitor"] as const;
 type Tab = (typeof TABS)[number];
 const TAB_LABELS: Record<Tab, string> = {
   overview: "Overview",
   sync: "Sync & Backfill",
   monitor: "Activity Log",
-  reference: "Reference",
 };
+
+const SOURCES = {
+  navDaily: "https://portal.amfiindia.com/spages/NAVAll.txt",
+  navHistory: "https://portal.amfiindia.com/DownloadNAVHistoryReport_Po.aspx",
+} as const;
 
 /** "Unauthorized" on its own leaves the reader stuck: the token box is right there at the
  *  top of this page, and the value lives in the .env file beside docker-compose.yml. Say so. */
@@ -84,51 +91,61 @@ function daysBetween(fromIso: string, toIso: string): number {
   return Math.round((Date.parse(toIso) - Date.parse(fromIso)) / 86_400_000);
 }
 
-/** The last run of one sync kind: when, why, how long, and what it said. */
-function LastJobLine({ record }: { record: SyncJobRecord | null }) {
-  if (!record) return null;
-  return (
-    <p className="mt-2 text-xs" style={{ color: record.ok ? "var(--mf-success)" : "var(--mf-danger)" }}>
-      <span style={{ color: "var(--mf-muted)" }}>
-        Last run {whenText(record.finished_at)} · {triggerText(record.trigger)} · {durationText(record.elapsed_seconds)}:{" "}
-      </span>
-      {record.message || (record.ok ? "done" : "failed")}
-    </p>
-  );
+/** One row of the jobs table: what a job does, when it runs by itself, and -- for those
+ *  that can be started from here -- its button. */
+interface JobRow {
+  key: string;
+  label: string;
+  schedule: string;
+  does: React.ReactNode;
+  /** The URL the job reads, shown under its description. */
+  source?: string;
+  /** The tracked sync job this row reports. Rows without one (the performance-table
+   *  rebuild) give their own last-run and result text. */
+  kind?: SyncJobKind;
+  lastText?: React.ReactNode;
+  resultText?: React.ReactNode;
+  /** Said in place of a successful run's message, when that message is repeated elsewhere. */
+  okSummary?: React.ReactNode;
+  action?: { label: string; runningLabel: string; pending: boolean; onRun: () => void; primary?: boolean; error?: unknown };
 }
 
-const JOB_ROWS: { kind: SyncJobKind; label: string; when: string }[] = [
-  { kind: "full", label: "Full refresh", when: "Nightly 00:05 IST: NAVs, plan/option, riskometer & AUM, TER, rebuild, audit" },
-  { kind: "nav", label: "NAV sync", when: "Evening 23:30 IST: the day's NAVs" },
-  { kind: "ter", label: "TER sync", when: "On startup: this month's official TER" },
-  { kind: "catchup", label: "Catch-up", when: "Hourly, only when a scheduled run was missed" },
-];
+const primaryButton = { background: "var(--mf-accent)", color: "white" };
+const secondaryButton = { background: "var(--mf-card-bg)", color: "var(--mf-fg)", border: "1px solid var(--mf-border)" };
 
-/** Each sync kind's last run, from records kept in the database -- so, unlike the in-memory
- *  counters this replaces, a restart does not wipe it back to "None yet". */
-function SyncHistoryTable({ job, now }: { job: SyncJobStatus; now: number }) {
+/** Every job on one table: what it does and reads, its schedule, its last run (records kept
+ *  in the database, so a restart does not wipe them), and its Run button. This replaces a
+ *  history table on the Overview plus four action cards that each repeated their job's
+ *  last run. */
+function SyncJobsTable({ rows, job, now, busy, busyText }: { rows: JobRow[]; job: SyncJobStatus; now: number; busy: boolean; busyText: string }) {
   const cell = "px-3 py-2 align-top";
   return (
     <div className="mt-3 overflow-x-auto rounded-xl border" style={{ borderColor: "var(--mf-border)" }}>
       <table className="w-full text-sm">
-        <caption className="sr-only">Last run of each sync job, times in IST</caption>
+        <caption className="sr-only">Each sync job: what it does, when it runs, its last run with times in IST, and a button to run it now</caption>
         <thead>
           <tr className="text-left text-xs" style={{ color: "var(--mf-muted)" }}>
             <th scope="col" className={cell}>Job</th>
             <th scope="col" className={cell}>Last run (IST)</th>
             <th scope="col" className={cell}>Took</th>
             <th scope="col" className={cell}>Result</th>
+            <th scope="col" className={cell}>
+              <span className="sr-only">Run now</span>
+            </th>
           </tr>
         </thead>
         <tbody>
-          {JOB_ROWS.map(({ kind, label, when }) => {
-            const r = job.last[kind];
-            const running = job.is_running && job.kind === kind;
+          {rows.map((row) => {
+            const r = row.kind ? job.last[row.kind] : null;
+            const running = !!row.kind && job.is_running && job.kind === row.kind;
+            const a = row.action;
             return (
-              <tr key={kind} className="border-t" style={{ borderColor: "var(--mf-border)" }}>
-                <td className={cell} style={{ minWidth: 190 }}>
-                  <div className="font-semibold">{label}</div>
-                  <div className="text-xs" style={{ color: "var(--mf-muted)" }}>{when}</div>
+              <tr key={row.key} className="border-t" style={{ borderColor: "var(--mf-border)" }}>
+                <td className={cell} style={{ minWidth: 300 }}>
+                  <div className="font-semibold">{row.label}</div>
+                  <div className="text-xs font-semibold" style={{ color: "var(--mf-accent)" }}>{row.schedule}</div>
+                  <div className="mt-0.5 text-xs" style={{ color: "var(--mf-muted)" }}>{row.does}</div>
+                  {row.source && <code className="mt-0.5 block break-all text-[0.68rem]" style={{ color: "var(--mf-muted)" }}>{row.source}</code>}
                 </td>
                 <td className={`${cell} whitespace-nowrap`}>
                   {running ? (
@@ -138,27 +155,45 @@ function SyncHistoryTable({ job, now }: { job: SyncJobStatus; now: number }) {
                       {whenText(r.finished_at)}
                       <div className="text-xs" style={{ color: "var(--mf-muted)" }}>{triggerText(r.trigger)}</div>
                     </>
+                  ) : row.lastText ? (
+                    row.lastText
                   ) : (
                     <span style={{ color: "var(--mf-muted)" }}>Not run yet</span>
                   )}
                 </td>
-                {/* Elapsed time while running: this column is a duration, and it used to show
-                    the start time here instead. */}
+                {/* Elapsed time while running: this column is a duration. */}
                 <td className={`${cell} whitespace-nowrap`}>{running ? runningForText(job.started_at, now) : r ? durationText(r.elapsed_seconds) : ""}</td>
-                <td className={cell} style={{ minWidth: 260 }}>
+                <td className={cell} style={{ minWidth: 240 }}>
+                  {/* While running, the step only: the banner above the tabs says when a step stalls. */}
                   {running ? (
-                    <span className="text-xs">
-                      {job.step || "Starting"}…
-                      {stalledText(job.step_started_at, now) && (
-                        <span style={{ color: "var(--mf-warning)" }}> ({stalledText(job.step_started_at, now)})</span>
-                      )}
-                    </span>
+                    <span className="text-xs">{job.step || "Starting"}…</span>
+                  ) : r?.ok && row.okSummary ? (
+                    row.okSummary
                   ) : r ? (
                     <span className="text-xs" style={{ color: r.ok ? "var(--mf-fg)" : "var(--mf-danger)" }}>
                       {r.ok ? "" : "Failed: "}
                       {r.message || (r.ok ? "Done" : "no detail")}
                     </span>
-                  ) : null}
+                  ) : (
+                    row.resultText ?? null
+                  )}
+                  {a?.error != null && <p className="mt-1 text-xs" style={{ color: "var(--mf-danger)" }}>{adminErrorText(a.error)}</p>}
+                </td>
+                <td className={`${cell} whitespace-nowrap text-right`}>
+                  {a ? (
+                    <button
+                      type="button"
+                      disabled={a.pending || busy}
+                      title={busy ? busyText : undefined}
+                      onClick={a.onRun}
+                      className="rounded-lg px-3 py-1.5 text-xs font-semibold disabled:opacity-50"
+                      style={a.primary ? primaryButton : secondaryButton}
+                    >
+                      {running || a.pending ? a.runningLabel : a.label}
+                    </button>
+                  ) : (
+                    <span className="text-xs" style={{ color: "var(--mf-muted)" }}>Automatic</span>
+                  )}
                 </td>
               </tr>
             );
@@ -184,26 +219,12 @@ function RefreshStepList({ steps }: { steps: RefreshStep[] }) {
           <span className="flex-1" style={{ color: s.ok ? "var(--mf-muted)" : "var(--mf-danger)", minWidth: 220 }}>
             {s.text}
             {s.newer && <span style={{ color: "var(--mf-muted)" }}> (from the newer {runLabel(s.newer)})</span>}
+            {/* A later NAV/TER sync's outcome leads; what the refresh itself reported follows. */}
+            {s.newer && s.own && <span className="block" style={{ color: "var(--mf-muted)" }}>This refresh&apos;s own step: {s.own}</span>}
           </span>
         </li>
       ))}
     </ul>
-  );
-}
-
-/** One NAV or TER line under "Last run". When a later NAV/TER sync has replaced the step,
- *  its outcome leads, and what the refresh itself reported follows, muted. */
-function RefreshResultLine({ label, step, failColor }: { label: string; step: RefreshStep; failColor: string }) {
-  return (
-    <li style={{ color: step.ok ? "var(--mf-success)" : failColor }}>
-      {label}
-      {step.newer ? `, from the newer ${runLabel(step.newer)}` : ""}: {step.text}
-      {step.newer && step.own && (
-        <div style={{ color: "var(--mf-muted)" }}>
-          This refresh&apos;s own {label} step: {step.own}
-        </div>
-      )}
-    </li>
   );
 }
 
@@ -459,10 +480,8 @@ export default function DataManagementPage() {
   // its outcome in place of the refresh's own, now out-of-date, one.
   const steps = refreshSteps(lastFull?.result, job?.last);
   const navStep = steps.find((s) => s.key === "nav");
-  const terStep = steps.find((s) => s.key === "ter");
-  // The run counts as a success once its NAVs land, so a failed repair step was invisible
-  // on this tab: the 09 Nov refresh's split repair timed out under an all-green summary.
-  const failedRepairs = steps.filter((s) => (s.key === "restatement" || s.key === "splits" || s.key === "rebuild") && !s.ok);
+  // The run counts as a success once its NAVs land, so a failed repair step (the 09 Nov
+  // refresh's split repair timed out under an all-green summary) is counted on its own.
   const stepProblems = steps.filter((s) => !s.ok && s.key !== "audit").length;
   // The refresh failed on its NAVs, but a later NAV sync or catch-up has since brought them in.
   const navCaughtUp = !!lastFull && !lastFull.ok && !!navStep?.newer && navStep.ok;
@@ -507,6 +526,60 @@ export default function DataManagementPage() {
   // all NAV history) is no longer fetched at all: its only warning was the NAV lag, which
   // the NAV card below now states from the cheap staleness figures.
   const { data: quality } = useQuery({ queryKey: ["data-quality"], queryFn: getDataQuality, enabled: activeTab === "sync" });
+
+  const jobRows: JobRow[] = [
+    {
+      key: "full",
+      kind: "full",
+      label: "Full refresh (recommended)",
+      schedule: "Nightly 00:05 IST",
+      does: "Every source in dependency order: today's NAVs and any missed days, a re-check of recent NAVs for restatements, unit-split repair, plan/option, riskometer & AUM, this month's TER, one performance-table rebuild, then the data audit. Steps below.",
+      // Its message is the NAV and TER steps' text, which the step list right below repeats.
+      okSummary: steps.length ? (
+        <span className="text-xs" style={{ color: steps.some((s) => !s.ok) ? "var(--mf-danger)" : "var(--mf-fg)" }}>
+          {steps.some((s) => !s.ok)
+            ? `${steps.filter((s) => !s.ok).map((s) => s.name).join(", ")}: needs attention. All ${steps.length} steps below.`
+            : `All ${steps.length} steps OK, listed below.`}
+        </span>
+      ) : undefined,
+      action: { label: "Run full refresh", runningLabel: "Refreshing…", pending: fullRefreshMut.isPending, onRun: () => fullRefreshMut.mutate(), primary: true, error: fullRefreshMut.error },
+    },
+    {
+      key: "nav",
+      kind: "nav",
+      label: "NAV sync",
+      schedule: "Evening 23:30 IST, and inside the full refresh",
+      does: "Today's closing NAV file from AMFI, then the recent unit-split repair and a performance-table rebuild.",
+      source: SOURCES.navDaily,
+      action: { label: "Sync NAVs", runningLabel: "Syncing…", pending: dailySyncMut.isPending, onRun: () => dailySyncMut.mutate(), error: dailySyncMut.error },
+    },
+    {
+      key: "ter",
+      kind: "ter",
+      label: "TER sync",
+      schedule: "On every start (unless fetched in the last few hours), and inside the full refresh",
+      does: "This month's official TER disclosure from AMFI's TER portal. Matched schemes are promoted to official status.",
+      source: status?.ter_portal_url,
+      action: { label: "Sync TER", runningLabel: "Syncing…", pending: terSyncMut.isPending, onRun: () => terSyncMut.mutate(), error: terSyncMut.error },
+    },
+    {
+      key: "catchup",
+      kind: "catchup",
+      label: "Catch-up",
+      schedule: "On start and hourly",
+      does: "Runs the missed full refresh, or only the missing NAVs, when the machine was off at a scheduled time, a run failed, or NAVs have fallen behind.",
+    },
+    {
+      key: "rebuild",
+      label: "Performance-table rebuild",
+      schedule: "After every sync and backfill, and every 10th chunk of a long backfill",
+      does: `Recomputes 1D/7D/30D/90D/1Y returns, 52-week high/low and asset-class summaries across all ${(stats?.schemes_count ?? 0).toLocaleString("en-IN")} schemes. Already automatic, so this button is for a manual repair, not routine use.`,
+      // "Not run yet" only once the stamp is known to be missing, not while it loads.
+      lastText: !quality ? "…" : quality.summary_table_built_at ? formatDate(quality.summary_table_built_at) : undefined,
+      resultText: recomputeMut.isSuccess ? <span className="text-xs" style={{ color: "var(--mf-success)" }}>{recomputeMut.data.message}</span> : undefined,
+      action: { label: "Rebuild", runningLabel: "Rebuilding…", pending: recomputeMut.isPending, onRun: () => recomputeMut.mutate(), error: recomputeMut.error },
+    },
+  ];
 
   // The token is a secret: it is never written back into the input once stored, only
   // reported as present. autoComplete="off" keeps password managers from saving it.
@@ -694,11 +767,11 @@ export default function DataManagementPage() {
                 !lastFull
                   ? "Runs nightly at 00:05 IST"
                   : navCaughtUp
-                    ? `Failed (${triggerText(lastFull.trigger)}); NAVs have since been caught up, see below`
+                    ? `Failed (${triggerText(lastFull.trigger)}); NAVs have since been caught up, see Sync & Backfill`
                     : !lastFull.ok
-                      ? `Failed (${triggerText(lastFull.trigger)}), see Sync history`
+                      ? `Failed (${triggerText(lastFull.trigger)}), see Sync & Backfill`
                       : stepProblems
-                        ? `${stepProblems} step${stepProblems === 1 ? "" : "s"} need${stepProblems === 1 ? "s" : ""} attention, see below`
+                        ? `${stepProblems} step${stepProblems === 1 ? "" : "s"} need${stepProblems === 1 ? "s" : ""} attention, see Sync & Backfill`
                         : `${triggerText(lastFull.trigger)} · took ${durationText(lastFull.elapsed_seconds)}`
               }
               tone={!lastFull ? "" : navCaughtUp ? "warn" : !lastFull.ok ? "neg" : stepProblems ? "warn" : "pos"}
@@ -721,8 +794,15 @@ export default function DataManagementPage() {
           </div>
           <p className="mt-3 text-xs" style={{ color: status.enable_sync_daemon ? "var(--mf-muted)" : "var(--mf-danger)" }}>
             {status.enable_sync_daemon
-              ? `Background sync is on. Next: ${nextRun.label} at ${new Date(nextRun.at * 1000).toLocaleTimeString("en-IN", { hour: "2-digit", minute: "2-digit", timeZone: "Asia/Kolkata" })} IST (${untilText(nextRun.at, serverNow)}). An hourly check catches up any run that was missed.`
+              ? `Background sync is on. Next: ${nextRun.label} at ${new Date(nextRun.at * 1000).toLocaleTimeString("en-IN", { hour: "2-digit", minute: "2-digit", timeZone: "Asia/Kolkata" })} IST (${untilText(nextRun.at, serverNow)}). An hourly check catches up any run that was missed; the Sync & Backfill tab lists every job's schedule.`
               : "Background sync is off (ENABLE_SYNC_DAEMON), so the data only changes when you sync from the Sync & Backfill tab."}
+          </p>
+          {/* The rest of what the old Reference tab's storage cards said: the card above
+              clamps at two lines, so the span and the fund count go here. */}
+          <p className="mt-1 text-xs" style={{ color: "var(--mf-muted)" }}>
+            Database: PostgreSQL 16 ({stats.db_path}), {Number(stats.file_size_mb).toLocaleString("en-IN")} MB ·{" "}
+            {stats.schemes_count.toLocaleString("en-IN")} schemes from {stats.amc_count} fund houses · NAVs from{" "}
+            {stats.min_date ? formatDate(stats.min_date) : "-"} to {stats.max_date ? formatDate(stats.max_date) : "-"}.
           </p>
 
           {(status.ter_backfill_status.is_running || status.backfill_status.is_running) && (
@@ -776,246 +856,52 @@ export default function DataManagementPage() {
               />
             )}
           </div>
+          {/* What the TER figures above count, beside them rather than on a tab of its own. */}
+          <dl className="mt-3 grid grid-cols-1 gap-x-4 gap-y-1 text-xs sm:grid-cols-[max-content_minmax(0,1fr)]">
+            <dt className="font-semibold">Official TER</dt>
+            <dd style={{ color: "var(--mf-muted)" }}>Matched by the AMFI TER-portal sync (Sync &amp; Backfill tab); dated and sourced.</dd>
+            <dt className="font-semibold">Legacy TER</dt>
+            <dd style={{ color: "var(--mf-muted)" }}>An old, unverified name match with no source URL or effective date. No longer written for new schemes.</dd>
+            <dt className="font-semibold">Unknown TER</dt>
+            <dd style={{ color: "var(--mf-muted)" }}>No TER record matched by any source yet.</dd>
+          </dl>
           <DataAuditPanel />
-
-          <h3 className="mt-8 text-base font-bold border-t pt-4" style={{ borderColor: "var(--mf-border)" }}>
-            Sync history
-          </h3>
-          <p className="mt-1 text-xs" style={{ color: "var(--mf-muted)" }}>
-            Each job&apos;s last run, whether scheduled, started by you or caught up after a missed run. Kept in the database, so it survives restarts.
-          </p>
-          <SyncHistoryTable job={job} now={serverNow} />
-          {lastFull && steps.length > 0 && (
-            <div className="mt-4">
-              <div className="text-sm font-semibold">
-                Last full refresh, step by step{" "}
-                <span className="text-xs font-normal" style={{ color: "var(--mf-muted)" }}>
-                  ({whenText(lastFull.finished_at)}, {triggerText(lastFull.trigger)})
-                </span>
-              </div>
-              <RefreshStepList steps={steps} />
-            </div>
-          )}
         </div>
       )}
 
       {activeTab === "sync" && status && (
         <div className="mt-4" role="tabpanel" id="dm-panel-sync" aria-labelledby="dm-tab-sync">
-          <div className="filter-box">
-            <div className="text-sm font-semibold">Full refresh (recommended)</div>
-            <p className="mt-1 text-xs" style={{ color: "var(--mf-muted)" }}>
-              Today&apos;s NAVs, then the plan/option resolution those NAVs make possible, then this month&apos;s official TER, then one
-              rebuild of the performance table. That order matters: TER matching reads a scheme&apos;s plan to decide which of AMFI&apos;s
-              two disclosed expense ratios belongs to it. It runs by itself every night at 00:05; if the machine was off then, it runs at
-              the next start or hourly check.
-            </p>
-            <button
-              type="button"
-              disabled={fullRefreshMut.isPending || busy}
-              title={busy ? busyText : undefined}
-              onClick={() => fullRefreshMut.mutate()}
-              className="mt-3 rounded-lg px-4 py-2 text-sm font-semibold disabled:opacity-50"
-              style={{ background: "var(--mf-accent)", color: "white" }}
-            >
-              {job?.is_running && job.kind === "full" ? "Refreshing…" : "Run full refresh"}
-            </button>
-            {busy && job?.kind !== "full" && <p className="mt-2 text-xs" style={{ color: "var(--mf-muted)" }}>Waiting: {busyText}.</p>}
-            {fullRefreshMut.isError && <p className="mt-2 text-xs" style={{ color: "var(--mf-danger)" }}>{adminErrorText(fullRefreshMut.error)}</p>}
-            {lastFull && !(job?.is_running && job.kind === "full") && (
-              <div className="mt-3 text-xs">
-                <div className="font-semibold">
-                  Last run {whenText(lastFull.finished_at)} · {triggerText(lastFull.trigger)} · took {durationText(lastFull.elapsed_seconds)}
-                  {lastFull.result?.filled ? ` · filled ${lastFull.result.filled.toLocaleString("en-IN")} NAVs for missed days` : ""}
-                </div>
-                <ul className="mt-1 flex flex-col gap-1">
-                  {navStep ? (
-                    <RefreshResultLine label="NAV" step={navStep} failColor="var(--mf-danger)" />
-                  ) : (
-                    <li style={{ color: lastFull.ok ? "var(--mf-success)" : "var(--mf-danger)" }}>{lastFull.message}</li>
-                  )}
-                  {lastFull.result?.resolve && (
-                    <li style={{ color: "var(--mf-muted)" }}>
-                      Plans:{" "}
-                      {lastFull.result.resolve.ok
-                        ? `${lastFull.result.resolve.resolved?.toLocaleString("en-IN") ?? "-"} schemes' plans confirmed from AMFI's Direct/Regular NAVs, ${lastFull.result.resolve.plan_changed ?? "-"} plan(s) corrected, ${lastFull.result.resolve.option_changed ?? "-"} option(s) filled` +
-                          (lastFull.result.resolve.plan_conflicts
-                            ? `, ${lastFull.result.resolve.plan_conflicts} left as AMFI states them though the NAVs disagree`
-                            : "")
-                        : lastFull.result.resolve.reason}
-                    </li>
-                  )}
-                  {terStep && <RefreshResultLine label="TER" step={terStep} failColor="var(--mf-warning)" />}
-                  {failedRepairs.map((s) => (
-                    <li key={s.key} style={{ color: "var(--mf-danger)" }}>
-                      {s.name} failed: {s.text}
-                    </li>
-                  ))}
-                </ul>
-              </div>
-            )}
-          </div>
-
-          <h3 className="mt-8 text-base font-bold border-t pt-4" style={{ borderColor: "var(--mf-border)" }}>
-            Individual actions
-          </h3>
-          <p className="mt-1 text-xs" style={{ color: "var(--mf-muted)" }}>
-            The same steps one at a time, for when only one source needs re-running.
+          <p className="text-xs" style={{ color: "var(--mf-muted)" }}>
+            Every sync and backfill write goes through one shared lock, so a manual action can never race the background daemon. Only one
+            sync job runs at a time, so the Run and backfill Start buttons are greyed out while one is running.
           </p>
-          <div className="mt-2 grid grid-cols-1 gap-4 md:grid-cols-3">
-            <div className="filter-box">
-              <div className="text-sm font-semibold">Trigger Live AMFI Sync</div>
-              <p className="mt-1 text-xs" style={{ color: "var(--mf-muted)" }}>
-                Downloads the latest official closing NAV file from AMFI, updates the database, and re-materializes all performance metrics.
-              </p>
-              <button
-                type="button"
-                disabled={dailySyncMut.isPending || busy}
-                title={busy ? busyText : undefined}
-                onClick={() => dailySyncMut.mutate()}
-                className="mt-3 rounded-lg px-4 py-2 text-sm font-semibold disabled:opacity-50"
-                style={{ background: "var(--mf-accent)", color: "white" }}
-              >
-                {job?.is_running && job.kind === "nav" ? "Syncing…" : "Start Daily NAV Sync Now"}
-              </button>
-              {dailySyncMut.isError && <p className="mt-2 text-xs" style={{ color: "var(--mf-danger)" }}>{adminErrorText(dailySyncMut.error)}</p>}
-              <LastJobLine record={job?.last.nav ?? null} />
-            </div>
-            <div className="filter-box">
-              <div className="text-sm font-semibold">Trigger Official TER Sync</div>
-              <p className="mt-1 text-xs" style={{ color: "var(--mf-muted)" }}>
-                Fetches this month&apos;s official TER disclosure from AMFI&apos;s TER portal and promotes matched schemes to &quot;official&quot; status.
-              </p>
-              <button
-                type="button"
-                disabled={terSyncMut.isPending || busy}
-                title={busy ? busyText : undefined}
-                onClick={() => terSyncMut.mutate()}
-                className="mt-3 rounded-lg px-4 py-2 text-sm font-semibold disabled:opacity-50"
-                style={{ background: "var(--mf-accent)", color: "white" }}
-              >
-                {job?.is_running && job.kind === "ter" ? "Syncing…" : "Sync Official TER Now"}
-              </button>
-              {terSyncMut.isError && <p className="mt-2 text-xs" style={{ color: "var(--mf-danger)" }}>{adminErrorText(terSyncMut.error)}</p>}
-              <LastJobLine record={job?.last.ter ?? null} />
-            </div>
-            <div className="filter-box">
-              <div className="text-sm font-semibold">Re-materialize Performance Table</div>
-              <p className="mt-1 text-xs" style={{ color: "var(--mf-muted)" }}>
-                Recomputes all 1D/7D/30D/90D/1Y returns, 52-week High/Low, and asset-class summaries across all {(stats?.schemes_count ?? 0).toLocaleString("en-IN")} schemes.
-                This already runs by itself at the end of every sync and every backfill (and every 10th chunk of a long one), so it is here for a manual
-                repair, not routine use.
-                {quality?.summary_table_built_at ? ` Last rebuilt ${formatDate(quality.summary_table_built_at)}.` : ""}
-              </p>
-              <button
-                type="button"
-                disabled={recomputeMut.isPending || busy}
-                title={busy ? busyText : undefined}
-                onClick={() => recomputeMut.mutate()}
-                className="mt-3 rounded-lg px-4 py-2 text-sm font-semibold disabled:opacity-50"
-                style={{ background: "var(--mf-card-bg)", color: "var(--mf-fg)", border: "1px solid var(--mf-border)" }}
-              >
-                {recomputeMut.isPending ? "Recomputing..." : "Recompute Summary Table"}
-              </button>
-              {recomputeMut.isSuccess && <p className="mt-2 text-xs" style={{ color: "var(--mf-success)" }}>{recomputeMut.data.message}</p>}
-            </div>
-          </div>
-
-          <h3 className="mt-8 text-base font-bold border-t pt-4" style={{ borderColor: "var(--mf-border)" }}>
-            Historical TER Backfill
-          </h3>
-          <p className="mt-1 text-sm" style={{ color: "var(--mf-muted)" }}>
-            The daily/startup TER sync only ever covers the current calendar month. AMFI&apos;s portal reaches back to FY2018-19 -- use this to pull in
-            older months on demand, in the background. Pages of each month now fetch concurrently, so a busy ~20,000-row month takes roughly a sixth of
-            the time a fully sequential fetch would.
-          </p>
-          {status.ter_backfill_status.is_running ? (
-            <div className="mt-3">
-              <Banner level={status.ter_backfill_status.should_stop ? "warning" : "info"}>
-                {status.ter_backfill_status.should_stop ? (
-                  <>
-                    <b>Stopping</b> -- finishing month {status.ter_backfill_status.current_month_idx} of {status.ter_backfill_status.total_months} (
-                    {status.ter_backfill_status.current_month_str}), then halting. This can take up to a minute or so on a large month.
-                  </>
-                ) : (
-                  <>
-                    TER Backfill In Progress: month {status.ter_backfill_status.current_month_idx} of {status.ter_backfill_status.total_months} (
-                    {status.ter_backfill_status.current_month_str})
-                  </>
-                )}
-              </Banner>
-              {terBackfillStalled && (
-                <div className="mt-2">
-                  <Banner level="warning">
-                    The TER backfill has made {terBackfillStalled}. A month waits for the nightly TER fetch to finish with AMFI&apos;s
-                    portal, and each page now gives up within minutes.
-                  </Banner>
-                </div>
-              )}
-              {status.ter_backfill_status.last_error && <div className="mt-2"><Banner level="warning">Note: {status.ter_backfill_status.last_error}</Banner></div>}
-              <button
-                type="button"
-                disabled={status.ter_backfill_status.should_stop || stopTerBackfillMut.isPending}
-                onClick={() => stopTerBackfillMut.mutate()}
-                className="mt-2 rounded-lg px-3 py-1.5 text-xs font-semibold disabled:opacity-50"
-                style={{ background: "var(--mf-danger)", color: "white" }}
-              >
-                {status.ter_backfill_status.should_stop ? "Stopping..." : "Stop TER Backfill"}
-              </button>
-            </div>
-          ) : (
-            <div className="mt-3 flex flex-wrap gap-2">
-              {terEnd && <Banner level={terEnd.level}>{terEnd.text}</Banner>}
-              <button
-                type="button"
-                disabled={busy || startTerBackfillMut.isPending}
-                title={busy ? busyText : undefined}
-                onClick={() => startTerBackfillMut.mutate(12)}
-                className="rounded-lg px-4 py-2 text-sm font-semibold disabled:opacity-50"
-                style={{ background: "var(--mf-accent)", color: "white" }}
-              >
-                Backfill Last 12 Months of TER
-              </button>
-              <div className="flex items-center gap-2 rounded-lg border px-2 py-1" style={{ borderColor: "var(--mf-border)" }}>
-                <label className="text-xs font-medium" style={{ color: "var(--mf-muted)" }}>
-                  Since
-                </label>
-                <input
-                  type="number"
-                  min={EARLIEST_BACKFILL_YEAR}
-                  max={new Date().getFullYear()}
-                  value={terStartYear}
-                  onChange={(e) => setTerStartYear(Number(e.target.value))}
-                  className="w-20 rounded border px-2 py-1 text-sm"
-                  style={{ borderColor: "var(--mf-border)", background: "var(--mf-card-bg)", color: "var(--mf-fg)" }}
-                />
-                <button
-                  type="button"
-                  disabled={!terMonths || busy || startTerBackfillMut.isPending}
-                  title={busy ? busyText : undefined}
-                  onClick={() => startTerBackfillMut.mutate(terMonths)}
-                  className="rounded-lg px-4 py-2 text-sm font-semibold disabled:opacity-50"
-                  style={{ background: "var(--mf-accent)", color: "white" }}
-                >
-                  Start TER Backfill Since {terStartYear} ({terMonths || "…"} months)
-                </button>
+          {job && <SyncJobsTable rows={jobRows} job={job} now={serverNow} busy={busy} busyText={busyText} />}
+          {lastFull && steps.length > 0 && (
+            <div className="mt-4">
+              <div className="text-sm font-semibold">
+                Last full refresh, step by step{" "}
+                <span className="text-xs font-normal" style={{ color: "var(--mf-muted)" }}>
+                  ({whenText(lastFull.finished_at)}, {triggerText(lastFull.trigger)}, took {durationText(lastFull.elapsed_seconds)}
+                  {lastFull.result?.filled ? `, filled ${lastFull.result.filled.toLocaleString("en-IN")} NAVs for missed days` : ""})
+                </span>
               </div>
-              {terMonthCountData?.oldest_month && (
-                <p className="w-full text-xs" style={{ color: "var(--mf-muted)" }}>
-                  Covers {terMonthCountData.oldest_month} to {terMonthCountData.newest_month}.
-                  {terStartYear < 2018 && " AMFI's portal holds nothing before 2018, so an earlier year fetches the same months."}
-                </p>
-              )}
+              <p className="mt-1 text-xs" style={{ color: "var(--mf-muted)" }}>
+                The order is a chain: plan/option resolution needs today&apos;s NAVs, and TER matching reads a scheme&apos;s plan to decide which of
+                AMFI&apos;s two disclosed expense ratios belongs to it. The run counts as a success once its NAVs land, so a failed later step shows
+                only here.
+              </p>
+              <RefreshStepList steps={steps} />
             </div>
           )}
-          {startTerBackfillMut.isError && <p className="mt-2 text-xs" style={{ color: "var(--mf-danger)" }}>{adminErrorText(startTerBackfillMut.error)}</p>}
 
           <h3 className="mt-8 text-base font-bold border-t pt-4" style={{ borderColor: "var(--mf-border)" }}>
-            Multi-Year Historical Backfill Engine
+            NAV history backfill
           </h3>
           <p className="mt-1 text-sm" style={{ color: "var(--mf-muted)" }}>
             AMFI limits each individual HTTP download to 90 days at a time. This pipeline divides the timeline from a chosen start year to present into
             89-day chunks, downloads them in reverse-chronological order, and bulk-ingests them in the background -- pick how far back below.
           </p>
+          <code className="mt-1 block break-all text-[0.68rem]" style={{ color: "var(--mf-muted)" }}>{SOURCES.navHistory}</code>
           {status.backfill_status.is_running ? (
             <div className="mt-3">
               <Banner level={status.backfill_status.should_stop ? "warning" : "info"}>
@@ -1124,6 +1010,101 @@ export default function DataManagementPage() {
           )}
           {startHistBackfillMut.isError && <p className="mt-2 text-xs" style={{ color: "var(--mf-danger)" }}>{adminErrorText(startHistBackfillMut.error)}</p>}
 
+          <h3 className="mt-8 text-base font-bold border-t pt-4" style={{ borderColor: "var(--mf-border)" }}>
+            TER history backfill
+          </h3>
+          <p className="mt-1 text-sm" style={{ color: "var(--mf-muted)" }}>
+            The daily/startup TER sync only ever covers the current calendar month. AMFI&apos;s portal reaches back to FY2018-19 -- use this to pull in
+            older months on demand, in the background. Pages of each month now fetch concurrently, so a busy ~20,000-row month takes roughly a sixth of
+            the time a fully sequential fetch would.
+          </p>
+          <code className="mt-1 block break-all text-[0.68rem]" style={{ color: "var(--mf-muted)" }}>{status.ter_portal_url}</code>
+          {status.ter_backfill_status.is_running ? (
+            <div className="mt-3">
+              <Banner level={status.ter_backfill_status.should_stop ? "warning" : "info"}>
+                {status.ter_backfill_status.should_stop ? (
+                  <>
+                    <b>Stopping</b> -- finishing month {status.ter_backfill_status.current_month_idx} of {status.ter_backfill_status.total_months} (
+                    {status.ter_backfill_status.current_month_str}), then halting. This can take up to a minute or so on a large month.
+                  </>
+                ) : (
+                  <>
+                    TER Backfill In Progress: month {status.ter_backfill_status.current_month_idx} of {status.ter_backfill_status.total_months} (
+                    {status.ter_backfill_status.current_month_str})
+                  </>
+                )}
+              </Banner>
+              {terBackfillStalled && (
+                <div className="mt-2">
+                  <Banner level="warning">
+                    The TER backfill has made {terBackfillStalled}. A month waits for the nightly TER fetch to finish with AMFI&apos;s
+                    portal, and each page now gives up within minutes.
+                  </Banner>
+                </div>
+              )}
+              {status.ter_backfill_status.last_error && <div className="mt-2"><Banner level="warning">Note: {status.ter_backfill_status.last_error}</Banner></div>}
+              <button
+                type="button"
+                disabled={status.ter_backfill_status.should_stop || stopTerBackfillMut.isPending}
+                onClick={() => stopTerBackfillMut.mutate()}
+                className="mt-2 rounded-lg px-3 py-1.5 text-xs font-semibold disabled:opacity-50"
+                style={{ background: "var(--mf-danger)", color: "white" }}
+              >
+                {status.ter_backfill_status.should_stop ? "Stopping..." : "Stop TER Backfill"}
+              </button>
+            </div>
+          ) : (
+            <div className="mt-3 flex flex-wrap gap-2">
+              {terEnd && <Banner level={terEnd.level}>{terEnd.text}</Banner>}
+              <button
+                type="button"
+                disabled={busy || startTerBackfillMut.isPending}
+                title={busy ? busyText : undefined}
+                onClick={() => startTerBackfillMut.mutate(12)}
+                className="rounded-lg px-4 py-2 text-sm font-semibold disabled:opacity-50"
+                style={{ background: "var(--mf-accent)", color: "white" }}
+              >
+                Backfill Last 12 Months of TER
+              </button>
+              <div className="flex items-center gap-2 rounded-lg border px-2 py-1" style={{ borderColor: "var(--mf-border)" }}>
+                <label className="text-xs font-medium" style={{ color: "var(--mf-muted)" }}>
+                  Since
+                </label>
+                <input
+                  type="number"
+                  min={EARLIEST_BACKFILL_YEAR}
+                  max={new Date().getFullYear()}
+                  value={terStartYear}
+                  onChange={(e) => setTerStartYear(Number(e.target.value))}
+                  className="w-20 rounded border px-2 py-1 text-sm"
+                  style={{ borderColor: "var(--mf-border)", background: "var(--mf-card-bg)", color: "var(--mf-fg)" }}
+                />
+                <button
+                  type="button"
+                  disabled={!terMonths || busy || startTerBackfillMut.isPending}
+                  title={busy ? busyText : undefined}
+                  onClick={() => startTerBackfillMut.mutate(terMonths)}
+                  className="rounded-lg px-4 py-2 text-sm font-semibold disabled:opacity-50"
+                  style={{ background: "var(--mf-accent)", color: "white" }}
+                >
+                  Start TER Backfill Since {terStartYear} ({terMonths || "…"} months)
+                </button>
+              </div>
+              {terMonthCountData?.oldest_month && (
+                <p className="w-full text-xs" style={{ color: "var(--mf-muted)" }}>
+                  Covers {terMonthCountData.oldest_month} to {terMonthCountData.newest_month}.
+                  {terStartYear < 2018 && " AMFI's portal holds nothing before 2018, so an earlier year fetches the same months."}
+                </p>
+              )}
+            </div>
+          )}
+          {startTerBackfillMut.isError && <p className="mt-2 text-xs" style={{ color: "var(--mf-danger)" }}>{adminErrorText(startTerBackfillMut.error)}</p>}
+
+          <h3 className="mt-8 text-base font-bold border-t pt-4" style={{ borderColor: "var(--mf-border)" }}>
+            Factor proxy funds
+          </h3>
+          <FactorProxyEditor lastNavs={quality ? { factor_market_last_nav: quality.factor_market_last_nav, factor_momentum_last_nav: quality.factor_momentum_last_nav } : undefined} />
+
         </div>
       )}
 
@@ -1202,87 +1183,6 @@ export default function DataManagementPage() {
               ))}
             </div>
           )}
-        </div>
-      )}
-
-      {activeTab === "reference" && status && stats && (
-        <div className="mt-4" role="tabpanel" id="dm-panel-reference" aria-labelledby="dm-tab-reference">
-          <h3 className="text-base font-bold">Database Storage</h3>
-          <div className="mt-2 grid grid-cols-2 gap-4 md:grid-cols-4">
-            <StatCard title="Database Storage Size" value={`${stats.file_size_mb} MB`} />
-            <StatCard title="Total Mutual Funds" value={stats.schemes_count.toLocaleString("en-IN")} sub={`Across ${stats.amc_count} fund houses`} />
-            <StatCard title="Historical NAV Records" value={stats.nav_count.toLocaleString("en-IN")} />
-            <StatCard title="Historical Data Span" value={stats.max_date ? `${stats.min_date} to ${stats.max_date}` : "N/A"} />
-          </div>
-
-          <div className="mt-6 grid grid-cols-1 gap-6 md:grid-cols-2">
-            <div>
-              <h4 className="text-sm font-semibold">Data Sources</h4>
-              <ul className="mt-2 flex flex-col gap-1.5 text-sm">
-                <li>
-                  <b>Daily Master NAV Feed</b>
-                  <br />
-                  <code className="text-xs">https://portal.amfiindia.com/spages/NAVAll.txt</code>
-                </li>
-                <li>
-                  <b>90-Day Historical Reports</b>
-                  <br />
-                  <code className="text-xs">https://portal.amfiindia.com/DownloadNAVHistoryReport_Po.aspx</code>
-                </li>
-                <li>
-                  <b>Official TER Disclosure Portal</b>
-                  <br />
-                  <code className="text-xs">{status.ter_portal_url}</code>
-                </li>
-              </ul>
-            </div>
-            <div>
-              <h4 className="text-sm font-semibold">Storage & Scheduler Details</h4>
-              <ul className="mt-2 flex flex-col gap-1.5 text-sm">
-                <li>
-                  <b>Database</b>: PostgreSQL 16 (<code className="text-xs">{stats.db_path}</code>)
-                </li>
-                <li>
-                  <b>Background sync daemon</b>: {status.enable_sync_daemon ? "enabled" : "disabled"}
-                </li>
-                <li>
-                  <b>Automated NAV Schedule</b>: every night at 00:05 IST and 23:30 IST, plus an hourly heartbeat catch-up.
-                </li>
-                <li>
-                  <b>Automated TER Schedule</b>: on every container start, plus every night at 00:20 IST (current month only).
-                </li>
-                <li>
-                  <b>Concurrency</b>: all sync/backfill writes are serialized behind a shared lock so a manual action can never race the
-                  background daemon.
-                </li>
-              </ul>
-            </div>
-          </div>
-
-          <h4 className="mt-6 text-sm font-semibold border-t pt-4" style={{ borderColor: "var(--mf-border)" }}>
-            Factor proxy funds
-          </h4>
-          <FactorProxyEditor lastNavs={quality ? { factor_market_last_nav: quality.factor_market_last_nav, factor_momentum_last_nav: quality.factor_momentum_last_nav } : undefined} />
-
-          <h4 className="mt-6 text-sm font-semibold border-t pt-4" style={{ borderColor: "var(--mf-border)" }}>
-            What each TER status means
-          </h4>
-          <table className="mt-2 w-full text-sm">
-            <tbody>
-              <tr className="border-b" style={{ borderColor: "var(--mf-border)" }}>
-                <td className="py-1.5"><b>Official -- auto-synced</b></td>
-                <td className="py-1.5" style={{ color: "var(--mf-muted)" }}>Matched by the AMFI TER-portal sync (see Overview tab); dated and sourced.</td>
-              </tr>
-              <tr className="border-b" style={{ borderColor: "var(--mf-border)" }}>
-                <td className="py-1.5"><b>Legacy (unverified name match)</b></td>
-                <td className="py-1.5" style={{ color: "var(--mf-muted)" }}>Historical name match with no source URL or effective date. No longer written for new schemes.</td>
-              </tr>
-              <tr className="border-b" style={{ borderColor: "var(--mf-border)" }}>
-                <td className="py-1.5"><b>Unknown</b></td>
-                <td className="py-1.5" style={{ color: "var(--mf-muted)" }}>No TER record matched by any source yet.</td>
-              </tr>
-            </tbody>
-          </table>
         </div>
       )}
     </AppShell>

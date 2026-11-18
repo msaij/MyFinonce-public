@@ -27,7 +27,7 @@ A bar across the top of every page holds the **market holiday tile**: a dot for 
 | `/holdings` | **Holdings** — your own portfolios, entered transaction by transaction. Shows value, total gain and how long the money behind it has been invested, return since start, XIRR, recent windows against peers, allocation, risk, SIPs and goals. |
 | `/screener` | **Scheme Screener** — filter and rank the whole scheme universe, with CSV export. |
 | `/quant` | **Quantitative MF Analysis** — one fund over the date window, in four tabs. **Summary**: where it stands among its peers (the Overview's ranking) and the key numbers. **Risk**: ratios, the worst fall and its recovery, daily loss thresholds, and how it came through past crises. **Versus benchmark**: beta, alpha, capture and, for equity funds, style tilts. **Costs**: expense ratio and Direct against Regular fee drag. IDCW plans are flagged, with a link to the Growth plan. |
-| `/admin` | **Data Management** — NAV and TER sync, historical backfill, live logs. |
+| `/admin` | **Data Management** — three tabs. Overview: data health, coverage and the row-level data audit. Sync & Backfill: every sync job with its schedule, last run and Run button, the last full refresh step by step, NAV and TER history backfills, and the factor proxy funds. Activity Log: live logs. |
 | `/scheme/[code]` | Single-fund page, reached from search and tables. |
 
 The date range and the plan (Direct/Regular) and option (Growth/IDCW) filters are shared across the mutual-fund pages and kept in the URL.
@@ -74,7 +74,7 @@ Day-to-day jobs go through one script:
 - The backend's source is mounted into its container, so a code change needs a restart, not a rebuild.
 - `backend` and `backend-image` refuse to restart while a sync job is running, because that would kill it mid-write. Pass `-Force` to override.
 
-**First run:** a fresh clone starts with an empty database. Open **Data Management** (`/admin`) and run the NAV and TER sync, then the historical backfill. Admin actions need the `X-Admin-Token` header: paste `ADMIN_TOKEN` from `.env` into the box at the top of that page.
+**First run:** a fresh clone starts with an empty database. Open **Data Management** (`/admin`) and, on its Sync & Backfill tab, run the NAV and TER sync, then the NAV history backfill. Admin actions need the `X-Admin-Token` header: paste `ADMIN_TOKEN` from `.env` into the box at the top of that page.
 
 The backend logs in as `mf_app`, which owns the app's tables but is not a superuser. On a new volume, Postgres creates that role on its first start (`scripts/postgres-init/10-app-role.sh`).
 
