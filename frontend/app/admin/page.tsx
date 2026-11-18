@@ -207,6 +207,51 @@ function SyncJobsTable({ rows, job, now, busy, busyText }: { rows: JobRow[]; job
   );
 }
 
+/** A section used now and then (a backfill, a setting): closed by default, with one line
+ *  of status beside its title so it need not be opened to be read. It opens by itself when
+ *  `attention` turns true -- running, failed -- and never closes on its own, so a result
+ *  that has just appeared is not hidden from the reader. */
+function Fold({ id, title, status, statusColor, attention, children }: { id: string; title: string; status?: string; statusColor?: string; attention: boolean; children: React.ReactNode }) {
+  const [open, setOpen] = useState(attention);
+  useEffect(() => {
+    if (attention) setOpen(true);
+  }, [attention]);
+  return (
+    <details id={id} open={open} onToggle={(e) => setOpen(e.currentTarget.open)} className="mt-4 rounded-xl border" style={{ borderColor: "var(--mf-border)" }}>
+      {/* A flex summary loses the browser's own disclosure triangle, so it draws one. */}
+      <summary className="flex cursor-pointer list-none flex-wrap items-baseline gap-x-3 gap-y-0.5 px-4 py-3 [&::-webkit-details-marker]:hidden">
+        <span aria-hidden className="w-3 flex-none text-xs" style={{ color: "var(--mf-muted)" }}>{open ? "▾" : "▸"}</span>
+        <span className="text-base font-bold">{title}</span>
+        {status && <span className="text-xs" style={{ color: statusColor ?? "var(--mf-muted)" }}>{status}</span>}
+      </summary>
+      <div className="border-t px-4 pb-4 pt-3" style={{ borderColor: "var(--mf-border)" }}>{children}</div>
+    </details>
+  );
+}
+
+/** A summary card that opens the details behind it. An <a>, not a <button>, because the
+ *  card's block content is not allowed inside a button. */
+function CardLink({ target, label, onOpen, children }: { target: string; label: string; onOpen: () => void; children: React.ReactNode }) {
+  return (
+    <a
+      href={`#${target}`}
+      onClick={(e) => {
+        e.preventDefault();
+        onOpen();
+      }}
+      className="block rounded-xl"
+      style={{ color: "inherit", textDecoration: "none" }}
+      title={label}
+    >
+      {children}
+    </a>
+  );
+}
+
+/** "Backfill completed at 12 Nov, 10:00 IST. Stored ..." -> its first sentence, for a
+ *  one-line status. */
+const firstSentence = (text: string) => text.match(/^.*?\.(?=\s|$)/)?.[0] ?? text;
+
 /** The last full refresh, step by step. The run counts as a success once its NAVs land, so
  *  this is the only place a failed enrichment step (riskometer, AUM, plan/option) shows. */
 function RefreshStepList({ steps }: { steps: RefreshStep[] }) {
@@ -334,10 +379,14 @@ function DataAuditPanel({ locked }: { locked?: string }) {
   const summary = audit?.summary;
   const errorChecks = audit?.checks.filter((c) => c.severity === "error").length ?? 0;
   const failing = (summary?.errors ?? 0) + (summary?.check_failures ?? 0);
+  // Checks that pass are folded into one line: the point of the list is the ones that did not.
+  const [showPassing, setShowPassing] = useState(false);
+  const passing = audit?.checks.filter((c) => c.status === "pass") ?? [];
+  const flagged = audit?.checks.filter((c) => c.status !== "pass") ?? [];
 
   return (
     <>
-      <div className="mt-8 flex flex-wrap items-end justify-between gap-3 border-t pt-4" style={{ borderColor: "var(--mf-border)" }}>
+      <div id="dm-audit" className="mt-8 flex flex-wrap items-end justify-between gap-3 border-t pt-4" style={{ borderColor: "var(--mf-border)" }}>
         <div>
           <h3 className="text-base font-bold">Data audit</h3>
           <p className="mt-1 text-xs" style={{ color: "var(--mf-muted)" }}>
@@ -387,9 +436,17 @@ function DataAuditPanel({ locked }: { locked?: string }) {
             )}
           </div>
           <div className="mt-3 rounded-xl border px-3" style={{ borderColor: "var(--mf-border)" }}>
-            {audit.checks.map((c) => (
+            {flagged.map((c) => (
               <AuditCheckRow key={c.name} check={c} />
             ))}
+            {passing.length > 0 && (
+              <div className="border-b py-2.5" style={{ borderColor: "var(--mf-border)" }}>
+                <button type="button" onClick={() => setShowPassing(!showPassing)} className="text-xs font-semibold" style={{ color: "var(--mf-accent)" }}>
+                  {showPassing ? "Hide" : "Show"} the {passing.length} check{passing.length === 1 ? "" : "s"} that pass
+                </button>
+              </div>
+            )}
+            {showPassing && passing.map((c) => <AuditCheckRow key={c.name} check={c} />)}
           </div>
         </>
       )}
@@ -414,6 +471,18 @@ export default function DataManagementPage() {
   const invalidate = () => queryClient.invalidateQueries({ queryKey: ["admin-status"] });
 
   const [activeTab, setActiveTab] = useState<Tab>("overview");
+  // A summary card opens the tab its details are on and scrolls to them. The tab and the
+  // target change in one render, so by the effect the target is on the page.
+  const [scrollTarget, setScrollTarget] = useState<string | null>(null);
+  const goTo = (tab: Tab, id: string) => {
+    setActiveTab(tab);
+    setScrollTarget(id);
+  };
+  useEffect(() => {
+    if (!scrollTarget) return;
+    document.getElementById(scrollTarget)?.scrollIntoView?.({ behavior: "smooth", block: "start" });
+    setScrollTarget(null);
+  }, [scrollTarget]);
   const [logLevel, setLogLevel] = useState<"INFO" | "WARNING" | "ERROR">("INFO");
   const [logFilter, setLogFilter] = useState("");
   const { entries: logEntries, connected: logConnected } = useLogStream(logLevel, logFilter);
@@ -610,6 +679,29 @@ export default function DataManagementPage() {
   const locked = busy || tokenMissing;
   const lockedText = tokenMissing ? "Store the admin token at the top of this page first" : busyText;
 
+  // One line of status for each folded section on Sync & Backfill, and whether it should
+  // open by itself: while it runs, when its last run went badly, or when a click failed.
+  const endColor = (level?: string) => (level === "danger" ? "var(--mf-danger)" : level === "warning" ? "var(--mf-warning)" : undefined);
+  const navBf = status?.backfill_status;
+  const navFold = navBf?.is_running
+    ? { text: `Running: chunk ${navBf.current_chunk_idx} of ${navBf.total_chunks}`, color: "var(--mf-accent)", attention: true }
+    : {
+        // With no run since the backend started, how far back the stored NAVs already reach.
+        text:
+          [navEnd ? firstSentence(navEnd.text) : "", completedChunks > 0 ? `${completedChunks.toLocaleString("en-IN")} date ranges stored` : ""].filter(Boolean).join(" · ") ||
+          (status?.stats.min_date ? `NAVs held from ${formatDate(status.stats.min_date)}` : ""),
+        color: endColor(navEnd?.level),
+        attention: navEnd?.level === "danger" || startHistBackfillMut.isError || stopHistBackfillMut.isError,
+      };
+  const terBf = status?.ter_backfill_status;
+  const terFold = terBf?.is_running
+    ? { text: `Running: month ${terBf.current_month_idx} of ${terBf.total_months}`, color: "var(--mf-accent)", attention: true }
+    : {
+        text: terEnd ? firstSentence(terEnd.text) : "Months before this one; AMFI's portal starts in 2018",
+        color: endColor(terEnd?.level),
+        attention: terEnd?.level === "danger" || startTerBackfillMut.isError || stopTerBackfillMut.isError,
+      };
+
   // NAV freshness, stated per trading day rather than by the newest date stored: the ~100
   // liquid and overnight funds publish every calendar day, so the newest stored date reads
   // "current" on a Sunday whether or not the other funds' Friday NAVs ever arrived.
@@ -621,6 +713,18 @@ export default function DataManagementPage() {
     ? daysBetween(staleness.current_max_date, staleness.expected_date)
     : 0;
 
+  // A proxy fund with no NAV for over a week cannot stand in for its factor: Quant and
+  // Holdings then say "factor proxy funds lack NAV data".
+  const proxyNavs = quality ? [quality.factor_market_last_nav, quality.factor_momentum_last_nav] : [];
+  const proxyStale = !!quality && !!navExpected && proxyNavs.some((d) => !d || daysBetween(d, navExpected) > 7);
+  const proxyFold = {
+    text: quality
+      ? `Last NAVs: market fund ${quality.factor_market_last_nav ? formatDate(quality.factor_market_last_nav) : "none"}, momentum fund ${quality.factor_momentum_last_nav ? formatDate(quality.factor_momentum_last_nav) : "none"}`
+      : "",
+    color: proxyStale ? "var(--mf-warning)" : undefined,
+    attention: proxyStale,
+  };
+
   return (
     <AppShell>
       <h1 className="sr-only">Data Management & AMFI Synchronization</h1>
@@ -629,7 +733,8 @@ export default function DataManagementPage() {
           <Banner level="warning">Set ADMIN_TOKEN in .env (see .env.example). Writes fail closed until it is configured.</Banner>
         </div>
       )}
-      {authRequired && (
+      {/* Only while no token is stored: once one is, a small tag in the tab bar says so. */}
+      {authRequired && !tokenStored && (
         <form
           className="mt-3 flex flex-wrap items-end gap-2"
           onSubmit={(e) => {
@@ -644,7 +749,7 @@ export default function DataManagementPage() {
               autoComplete="off"
               spellCheck={false}
               value={adminTokenInput}
-              placeholder={tokenStored ? "Stored -- paste a new one to replace it" : "Paste ADMIN_TOKEN"}
+              placeholder="Paste ADMIN_TOKEN"
               onChange={(e) => setAdminTokenInput(e.target.value)}
               className="rounded-lg border px-2 py-1.5 text-sm"
               style={{ borderColor: "var(--mf-border)", background: "var(--mf-card-bg)", color: "var(--mf-fg)", minWidth: 260 }}
@@ -658,18 +763,8 @@ export default function DataManagementPage() {
           >
             Store token
           </button>
-          {tokenStored && (
-            <button
-              type="button"
-              onClick={forgetToken}
-              className="rounded-lg px-3 py-2 text-xs font-semibold"
-              style={{ background: "var(--mf-card-bg)", color: "var(--mf-fg)", border: "1px solid var(--mf-border)" }}
-            >
-              Forget token
-            </button>
-          )}
-          <span role="status" className="self-center text-xs" style={{ color: tokenStored ? "var(--mf-success)" : "var(--mf-muted)" }}>
-            {tokenStored ? "Token stored for this tab." : "No token stored: the Run, Start, Stop and Save buttons stay greyed out until you store one."}
+          <span role="status" className="self-center text-xs" style={{ color: "var(--mf-muted)" }}>
+            No token stored: the Run, Start, Stop and Save buttons stay greyed out until you store one.
           </span>
         </form>
       )}
@@ -702,12 +797,20 @@ export default function DataManagementPage() {
             </button>
           ))}
         </div>
-        {/* When the figures below were read, not a flicker on every poll. */}
-        {statusUpdatedAt > 0 && (
-          <span className="ml-auto text-xs" style={{ color: "var(--mf-muted)" }}>
-            Status as of {formatDateTimeIst(statusUpdatedAt / 1000, { seconds: true })}
-          </span>
-        )}
+        <div className="ml-auto flex flex-wrap items-center gap-x-3 gap-y-1 text-xs">
+          {authRequired && tokenStored && (
+            <span role="status" className="flex items-center gap-1.5">
+              <span style={{ color: "var(--mf-success)" }}>Admin token stored</span>
+              <button type="button" onClick={forgetToken} className="font-semibold underline" style={{ color: "var(--mf-accent)" }}>
+                Forget
+              </button>
+            </span>
+          )}
+          {/* When the figures below were read, not a flicker on every poll. */}
+          {statusUpdatedAt > 0 && (
+            <span style={{ color: "var(--mf-muted)" }}>Status as of {formatDateTimeIst(statusUpdatedAt / 1000, { seconds: true })}</span>
+          )}
+        </div>
       </div>
 
       {statusFailed && (
@@ -750,6 +853,7 @@ export default function DataManagementPage() {
         <div className="mt-4" role="tabpanel" id="dm-panel-overview" aria-labelledby="dm-tab-overview">
           <h3 className="text-base font-bold">At a glance</h3>
           <div className="mt-3 grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
+            <CardLink target="dm-jobs" label="Open the sync jobs on Sync & Backfill" onOpen={() => goTo("sync", "dm-jobs")}>
             {staleness?.is_stale ? (
               <StatCard
                 title="NAV data"
@@ -770,6 +874,8 @@ export default function DataManagementPage() {
                 tone={navShare == null || navShare >= 0.95 ? "pos" : "warn"}
               />
             )}
+            </CardLink>
+            <CardLink target={steps.length ? "dm-steps" : "dm-jobs"} label="Open the last full refresh, step by step" onOpen={() => goTo("sync", steps.length ? "dm-steps" : "dm-jobs")}>
             <StatCard
               title="Last full refresh"
               value={lastFull ? whenText(lastFull.finished_at) : "Not run yet"}
@@ -777,25 +883,28 @@ export default function DataManagementPage() {
                 !lastFull
                   ? "Runs nightly at 00:05 IST"
                   : navCaughtUp
-                    ? `Failed (${triggerText(lastFull.trigger)}); NAVs have since been caught up, see Sync & Backfill`
+                    ? `Failed (${triggerText(lastFull.trigger)}); NAVs have since been caught up, click for the steps`
                     : !lastFull.ok
-                      ? `Failed (${triggerText(lastFull.trigger)}), see Sync & Backfill`
+                      ? `Failed (${triggerText(lastFull.trigger)}), click for the steps`
                       : stepProblems
-                        ? `${stepProblems} step${stepProblems === 1 ? "" : "s"} need${stepProblems === 1 ? "s" : ""} attention, see Sync & Backfill`
+                        ? `${stepProblems} step${stepProblems === 1 ? "" : "s"} need${stepProblems === 1 ? "s" : ""} attention, click for the steps`
                         : `${triggerText(lastFull.trigger)}${lateText(lastFull) ? `, ${lateText(lastFull)}` : ""} · took ${durationText(lastFull.elapsed_seconds)}`
               }
               tone={!lastFull ? "" : navCaughtUp ? "warn" : !lastFull.ok ? "neg" : stepProblems ? "warn" : "pos"}
             />
+            </CardLink>
+            <CardLink target="dm-audit" label="Go to the data audit below" onOpen={() => goTo("overview", "dm-audit")}>
             <StatCard
               title="Data audit"
               value={!audit || audit.empty ? "Not run yet" : auditFailing ? `${auditFailing} check${auditFailing === 1 ? "" : "s"} failing` : "All clear"}
               sub={
                 audit && !audit.empty
                   ? `${auditFailing ? `${(audit.summary?.error_rows ?? 0).toLocaleString("en-IN")} rows · ` : ""}${audit.run_at ? formatDate(audit.run_at) : ""} (${triggerText(audit.trigger)})`
-                  : "Row-level checks, below"
+                  : "Row-level checks, click to open"
               }
               tone={!audit || audit.empty ? "" : auditFailing ? "neg" : "pos"}
             />
+            </CardLink>
             <StatCard
               title="Database"
               value={`${(Number(stats.file_size_mb) / 1024).toFixed(1)} GB`}
@@ -826,6 +935,8 @@ export default function DataManagementPage() {
               </Banner>
             </div>
           )}
+
+          <DataAuditPanel locked={tokenMissing ? lockedText : undefined} />
 
           <h3 className="mt-8 text-base font-bold border-t pt-4" style={{ borderColor: "var(--mf-border)" }}>
             Coverage of live schemes
@@ -875,7 +986,6 @@ export default function DataManagementPage() {
             <dt className="font-semibold">Unknown TER</dt>
             <dd style={{ color: "var(--mf-muted)" }}>No TER record matched by any source yet.</dd>
           </dl>
-          <DataAuditPanel locked={tokenMissing ? lockedText : undefined} />
         </div>
       )}
 
@@ -885,9 +995,10 @@ export default function DataManagementPage() {
             Every sync and backfill write goes through one shared lock, so a manual action can never race the background daemon. Only one
             sync job runs at a time, so the Run and backfill Start buttons are greyed out while one is running.
           </p>
+          <div id="dm-jobs" />
           {job && <SyncJobsTable rows={jobRows} job={job} now={serverNow} busy={locked} busyText={lockedText} />}
           {lastFull && steps.length > 0 && (
-            <div className="mt-4">
+            <div id="dm-steps" className="mt-4">
               <div className="text-sm font-semibold">
                 Last full refresh, step by step{" "}
                 <span className="text-xs font-normal" style={{ color: "var(--mf-muted)" }}>
@@ -905,9 +1016,14 @@ export default function DataManagementPage() {
           )}
 
           <h3 className="mt-8 text-base font-bold border-t pt-4" style={{ borderColor: "var(--mf-border)" }}>
-            NAV history backfill
+            Occasional
           </h3>
-          <p className="mt-1 text-sm" style={{ color: "var(--mf-muted)" }}>
+          <p className="mt-1 text-xs" style={{ color: "var(--mf-muted)" }}>
+            History backfills and a setting, closed until needed. Each opens by itself while it runs or when something in it needs a look.
+          </p>
+
+          <Fold id="dm-nav-backfill" title="NAV history backfill" status={navFold.text} statusColor={navFold.color} attention={navFold.attention}>
+          <p className="text-xs" style={{ color: "var(--mf-muted)" }}>
             AMFI limits each individual HTTP download to 90 days at a time. This pipeline divides the timeline from a chosen start year to present into
             89-day chunks, downloads them in reverse-chronological order, and bulk-ingests them in the background -- pick how far back below.
           </p>
@@ -923,7 +1039,7 @@ export default function DataManagementPage() {
                   </>
                 ) : (
                   <>
-                    Backfill In Progress: chunk {status.backfill_status.current_chunk_idx} of {status.backfill_status.total_chunks} (
+                    Running: chunk {status.backfill_status.current_chunk_idx} of {status.backfill_status.total_chunks} (
                     {status.backfill_status.current_chunk_str}) -- {status.backfill_status.records_added.toLocaleString("en-IN")} NAV records added this
                     session.
                     {(status.backfill_status.skipped_chunks ?? 0) > 0 &&
@@ -947,7 +1063,7 @@ export default function DataManagementPage() {
                 className="mt-2 rounded-lg px-3 py-1.5 text-xs font-semibold disabled:opacity-50"
                 style={{ background: "var(--mf-danger)", color: "white" }}
               >
-                {status.backfill_status.should_stop ? "Stopping..." : "Pause / Stop Backfill"}
+                {status.backfill_status.should_stop ? "Stopping…" : "Stop backfill"}
               </button>
             </div>
           ) : (
@@ -964,7 +1080,7 @@ export default function DataManagementPage() {
                 className="rounded-lg px-4 py-2 text-sm font-semibold disabled:opacity-50"
                 style={{ background: "var(--mf-card-bg)", color: "var(--mf-fg)", border: "1px solid var(--mf-border)" }}
               >
-                Backfill Past Year (5 Chunks)
+                Backfill the past year (5 chunks)
               </button>
               <div className="flex items-center gap-2 rounded-lg border px-2 py-1" style={{ borderColor: "var(--mf-border)" }}>
                 <label className="text-xs font-medium" style={{ color: "var(--mf-muted)" }}>
@@ -987,7 +1103,7 @@ export default function DataManagementPage() {
                   className="rounded-lg px-4 py-2 text-sm font-semibold disabled:opacity-50"
                   style={{ background: "var(--mf-accent)", color: "white" }}
                 >
-                  Start Full Backfill Since {backfillStartYear} ({chunkCountData?.total_chunks ?? "..."} Chunks)
+                  Backfill since {backfillStartYear} ({chunkCountData?.total_chunks ?? "…"} chunks)
                 </button>
               </div>
               {completedChunks > 0 && (
@@ -1012,18 +1128,17 @@ export default function DataManagementPage() {
                     className="mt-2 rounded-lg px-3 py-1.5 text-xs font-semibold disabled:opacity-50"
                     style={{ background: "var(--mf-card-bg)", color: "var(--mf-fg)", border: "1px solid var(--mf-border)" }}
                   >
-                    Re-download Everything (Ignore Checkpoints)
+                    Re-download everything, ignoring checkpoints
                   </button>
                 </div>
               )}
             </div>
           )}
           {startHistBackfillMut.isError && <p className="mt-2 text-xs" style={{ color: "var(--mf-danger)" }}>{adminErrorText(startHistBackfillMut.error)}</p>}
+          </Fold>
 
-          <h3 className="mt-8 text-base font-bold border-t pt-4" style={{ borderColor: "var(--mf-border)" }}>
-            TER history backfill
-          </h3>
-          <p className="mt-1 text-sm" style={{ color: "var(--mf-muted)" }}>
+          <Fold id="dm-ter-backfill" title="TER history backfill" status={terFold.text} statusColor={terFold.color} attention={terFold.attention}>
+          <p className="text-xs" style={{ color: "var(--mf-muted)" }}>
             The daily/startup TER sync only ever covers the current calendar month. AMFI&apos;s portal reaches back to FY2018-19 -- use this to pull in
             older months on demand, in the background. Pages of each month now fetch concurrently, so a busy ~20,000-row month takes roughly a sixth of
             the time a fully sequential fetch would.
@@ -1039,7 +1154,7 @@ export default function DataManagementPage() {
                   </>
                 ) : (
                   <>
-                    TER Backfill In Progress: month {status.ter_backfill_status.current_month_idx} of {status.ter_backfill_status.total_months} (
+                    Running: month {status.ter_backfill_status.current_month_idx} of {status.ter_backfill_status.total_months} (
                     {status.ter_backfill_status.current_month_str})
                   </>
                 )}
@@ -1060,7 +1175,7 @@ export default function DataManagementPage() {
                 className="mt-2 rounded-lg px-3 py-1.5 text-xs font-semibold disabled:opacity-50"
                 style={{ background: "var(--mf-danger)", color: "white" }}
               >
-                {status.ter_backfill_status.should_stop ? "Stopping..." : "Stop TER Backfill"}
+                {status.ter_backfill_status.should_stop ? "Stopping…" : "Stop backfill"}
               </button>
             </div>
           ) : (
@@ -1072,9 +1187,9 @@ export default function DataManagementPage() {
                 title={locked ? lockedText : undefined}
                 onClick={() => startTerBackfillMut.mutate(12)}
                 className="rounded-lg px-4 py-2 text-sm font-semibold disabled:opacity-50"
-                style={{ background: "var(--mf-accent)", color: "white" }}
+                style={secondaryButton}
               >
-                Backfill Last 12 Months of TER
+                Backfill the last 12 months
               </button>
               <div className="flex items-center gap-2 rounded-lg border px-2 py-1" style={{ borderColor: "var(--mf-border)" }}>
                 <label className="text-xs font-medium" style={{ color: "var(--mf-muted)" }}>
@@ -1097,7 +1212,7 @@ export default function DataManagementPage() {
                   className="rounded-lg px-4 py-2 text-sm font-semibold disabled:opacity-50"
                   style={{ background: "var(--mf-accent)", color: "white" }}
                 >
-                  Start TER Backfill Since {terStartYear} ({terMonths || "…"} months)
+                  Backfill since {terStartYear} ({terMonths || "…"} months)
                 </button>
               </div>
               {terMonthCountData?.oldest_month && (
@@ -1109,11 +1224,11 @@ export default function DataManagementPage() {
             </div>
           )}
           {startTerBackfillMut.isError && <p className="mt-2 text-xs" style={{ color: "var(--mf-danger)" }}>{adminErrorText(startTerBackfillMut.error)}</p>}
+          </Fold>
 
-          <h3 className="mt-8 text-base font-bold border-t pt-4" style={{ borderColor: "var(--mf-border)" }}>
-            Factor proxy funds
-          </h3>
+          <Fold id="dm-factor-proxies" title="Factor proxy funds" status={proxyFold.text} statusColor={proxyFold.color} attention={proxyFold.attention}>
           <FactorProxyEditor locked={tokenMissing ? lockedText : undefined} lastNavs={quality ? { factor_market_last_nav: quality.factor_market_last_nav, factor_momentum_last_nav: quality.factor_momentum_last_nav } : undefined} />
+          </Fold>
 
         </div>
       )}

@@ -182,6 +182,67 @@ describe("Data Management page", () => {
     expect(text()).toContain("started 9 h 55 min late");
   });
 
+  it("puts the audit straight under the cards, and folds the checks that pass", async () => {
+    const check = (name: string, status: string, severity = "error") =>
+      ({ name, title: name, description: "", status, severity, count: status === "pass" ? 0 : 8, detail: null, samples: [] });
+    admin.getLatestAudit.mockResolvedValue({
+      ...emptyAudit,
+      empty: false,
+      run_at: "2026-11-18T04:44:49+00:00",
+      trigger: "scheduled_00:05",
+      elapsed_ms: 1200,
+      summary: { errors: 1, error_rows: 8, warnings: 0, infos: 0, check_failures: 0 },
+      checks: [check("Zero NAV", "flagged"), check("Duplicate rows", "pass"), check("Future dates", "pass")],
+    });
+    await render();
+    const headings = [...container.querySelectorAll("h3")].map((h) => h.textContent);
+    expect(headings.indexOf("Data audit")).toBeGreaterThan(-1);
+    expect(headings.indexOf("Data audit")).toBeLessThan(headings.indexOf("Coverage of live schemes"));
+    expect(text()).toContain("Zero NAV");
+    expect(text()).not.toContain("Duplicate rows");
+    await act(async () => button("Show the 2 checks that pass")!.click());
+    expect(text()).toContain("Duplicate rows");
+  });
+
+  it("opens the Sync tab from the NAV data card", async () => {
+    await render();
+    const card = [...container.querySelectorAll("a")].find((a) => a.textContent?.includes("NAV data"))!;
+    await act(async () => card.click());
+    await settle();
+    expect(tab("Sync & Backfill")!.getAttribute("aria-selected")).toBe("true");
+  });
+
+  it("keeps the backfills and proxies closed until one needs a look", async () => {
+    await render();
+    await openSyncTab();
+    const fold = (id: string) => container.querySelector(`details#${id}`) as HTMLDetailsElement;
+    expect(fold("dm-nav-backfill").open).toBe(false);
+    expect(fold("dm-ter-backfill").open).toBe(false);
+    expect(fold("dm-factor-proxies").open).toBe(false);
+    // Its status line is readable while closed.
+    expect(fold("dm-factor-proxies").querySelector("summary")!.textContent).toContain("Last NAVs: market fund 17 Nov 2026");
+  });
+
+  it("opens a backfill's section while it runs", async () => {
+    const running = status();
+    running.backfill_status = { ...running.backfill_status, is_running: true, current_chunk_idx: 3, total_chunks: 50, current_chunk_str: "2025-01-01 to 2025-03-30" };
+    admin.getAdminStatus.mockResolvedValue(running);
+    await render();
+    await openSyncTab();
+    const nav = container.querySelector("details#dm-nav-backfill") as HTMLDetailsElement;
+    expect(nav.open).toBe(true);
+    expect(nav.querySelector("summary")!.textContent).toContain("Running: chunk 3 of 50");
+  });
+
+  it("swaps the token box for a small tag once a token is stored", async () => {
+    token.value = "stored-earlier";
+    await render();
+    expect(container.querySelector('input[type="password"]')).toBeNull();
+    expect(text()).toContain("Admin token stored");
+    await act(async () => button("Forget")!.click());
+    expect(container.querySelector('input[type="password"]')).not.toBeNull();
+  });
+
   it("greys out the write buttons until the admin token is stored", async () => {
     await render();
     expect((button("Run audit now") as HTMLButtonElement).disabled).toBe(true);
