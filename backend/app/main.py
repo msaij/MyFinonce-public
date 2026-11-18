@@ -57,7 +57,9 @@ def _write_access_line(request: Request, status: int, t0: float) -> None:
         dv = get_data_version()
     except Exception:
         dv = None
-    _access_log.info(json.dumps({
+    # A server error is a warning, so it still reaches the activity log, which leaves out
+    # this logger's INFO lines (app_logging._QUIET_INFO_LOGGERS).
+    _access_log.log(logging.WARNING if status >= 500 else logging.INFO, json.dumps({
         "method": request.method,
         "path": request.url.path,
         "status": status,

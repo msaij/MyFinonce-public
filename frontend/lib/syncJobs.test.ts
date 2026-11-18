@@ -2,7 +2,28 @@ import { describe, expect, it } from "vitest";
 
 import type { SyncJobKind, SyncJobRecord } from "@/lib/api/admin";
 
-import { backfillEndBanner, clockSkewText, durationText, newerRun, nextScheduledRun, serverClockOffsetMs, stalledText, refreshSteps, runLabel, runningForText, triggerText, untilText, whenText } from "./syncJobs";
+import { backfillEndBanner, clockSkewText, durationText, lateText, newerRun, nextScheduledRun, serverClockOffsetMs, stalledText, refreshSteps, runLabel, runningForText, triggerText, untilText, whenText } from "./syncJobs";
+
+// Uses `ist` (epoch seconds of an IST wall-clock time), declared below; the calls run
+// inside `it`, after the module has finished loading.
+describe("a scheduled run that started late", () => {
+  it("says how late, measured from its slot", () => {
+    // The 18 Nov 2026 refresh: due 00:05, started 10:00 when the PC woke.
+    expect(lateText({ trigger: "scheduled_00:05", started_at: ist(2026, 11, 18, 10, 0) })).toBe("started 9 h 55 min late");
+  });
+  it("is quiet for a run that started on time, or within a few minutes", () => {
+    expect(lateText({ trigger: "scheduled_00:05", started_at: ist(2026, 11, 18, 0, 5) })).toBe("");
+    expect(lateText({ trigger: "scheduled_23:30", started_at: ist(2026, 11, 17, 23, 39) })).toBe("");
+  });
+  it("measures a 23:30 run that began after midnight from the evening before", () => {
+    expect(lateText({ trigger: "scheduled_23:30", started_at: ist(2026, 11, 18, 0, 10) })).toBe("started 40 min late");
+  });
+  it("says nothing for runs that have no slot", () => {
+    expect(lateText({ trigger: "manual", started_at: ist(2026, 11, 18, 10, 0) })).toBe("");
+    expect(lateText({ trigger: "heartbeat", started_at: ist(2026, 11, 18, 10, 0) })).toBe("");
+    expect(lateText(null)).toBe("");
+  });
+});
 
 // 2026-09-29 15:00 IST = 09:30 UTC.
 const IST_1500 = Date.UTC(2026, 8, 29, 9, 30);

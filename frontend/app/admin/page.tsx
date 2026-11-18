@@ -36,6 +36,7 @@ import {
   backfillEndBanner,
   clockSkewText,
   durationText,
+  lateText,
   nextScheduledRun,
   refreshSteps,
   serverClockOffsetMs,
@@ -154,6 +155,8 @@ function SyncJobsTable({ rows, job, now, busy, busyText }: { rows: JobRow[]; job
                     <>
                       {whenText(r.finished_at)}
                       <div className="text-xs" style={{ color: "var(--mf-muted)" }}>{triggerText(r.trigger)}</div>
+                      {/* On its own line: the cell does not wrap. */}
+                      {lateText(r) && <div className="text-xs" style={{ color: "var(--mf-warning)" }}>{lateText(r)}</div>}
                     </>
                   ) : row.lastText ? (
                     row.lastText
@@ -320,7 +323,8 @@ function AuditCheckRow({ check }: { check: AuditCheck }) {
   );
 }
 
-function DataAuditPanel() {
+/** `locked`: why the audit cannot be run from here right now (no admin token), or undefined. */
+function DataAuditPanel({ locked }: { locked?: string }) {
   const queryClient = useQueryClient();
   const { data: audit, isError, error } = useQuery({ queryKey: ["data-audit"], queryFn: getLatestAudit });
   const runMut = useMutation({
@@ -345,7 +349,8 @@ function DataAuditPanel() {
         </div>
         <button
           type="button"
-          disabled={runMut.isPending}
+          disabled={runMut.isPending || !!locked}
+          title={locked}
           onClick={() => runMut.mutate()}
           className="rounded-lg px-4 py-2 text-sm font-semibold disabled:opacity-50"
           style={{ background: "var(--mf-accent)", color: "white" }}
@@ -599,6 +604,11 @@ export default function DataManagementPage() {
   };
   const authRequired = meta?.flags?.admin_auth_required === true;
   const tokenConfigured = meta?.flags?.admin_token_configured === true;
+  // Every write is refused without the token: grey the buttons out and say why on hover,
+  // rather than let each click fail with "Unauthorized".
+  const tokenMissing = authRequired && !tokenStored;
+  const locked = busy || tokenMissing;
+  const lockedText = tokenMissing ? "Store the admin token at the top of this page first" : busyText;
 
   // NAV freshness, stated per trading day rather than by the newest date stored: the ~100
   // liquid and overnight funds publish every calendar day, so the newest stored date reads
@@ -659,7 +669,7 @@ export default function DataManagementPage() {
             </button>
           )}
           <span role="status" className="self-center text-xs" style={{ color: tokenStored ? "var(--mf-success)" : "var(--mf-muted)" }}>
-            {tokenStored ? "Token stored for this tab." : "No token stored: sync and backfill buttons will be refused."}
+            {tokenStored ? "Token stored for this tab." : "No token stored: the Run, Start, Stop and Save buttons stay greyed out until you store one."}
           </span>
         </form>
       )}
@@ -772,7 +782,7 @@ export default function DataManagementPage() {
                       ? `Failed (${triggerText(lastFull.trigger)}), see Sync & Backfill`
                       : stepProblems
                         ? `${stepProblems} step${stepProblems === 1 ? "" : "s"} need${stepProblems === 1 ? "s" : ""} attention, see Sync & Backfill`
-                        : `${triggerText(lastFull.trigger)} · took ${durationText(lastFull.elapsed_seconds)}`
+                        : `${triggerText(lastFull.trigger)}${lateText(lastFull) ? `, ${lateText(lastFull)}` : ""} · took ${durationText(lastFull.elapsed_seconds)}`
               }
               tone={!lastFull ? "" : navCaughtUp ? "warn" : !lastFull.ok ? "neg" : stepProblems ? "warn" : "pos"}
             />
@@ -865,7 +875,7 @@ export default function DataManagementPage() {
             <dt className="font-semibold">Unknown TER</dt>
             <dd style={{ color: "var(--mf-muted)" }}>No TER record matched by any source yet.</dd>
           </dl>
-          <DataAuditPanel />
+          <DataAuditPanel locked={tokenMissing ? lockedText : undefined} />
         </div>
       )}
 
@@ -875,13 +885,13 @@ export default function DataManagementPage() {
             Every sync and backfill write goes through one shared lock, so a manual action can never race the background daemon. Only one
             sync job runs at a time, so the Run and backfill Start buttons are greyed out while one is running.
           </p>
-          {job && <SyncJobsTable rows={jobRows} job={job} now={serverNow} busy={busy} busyText={busyText} />}
+          {job && <SyncJobsTable rows={jobRows} job={job} now={serverNow} busy={locked} busyText={lockedText} />}
           {lastFull && steps.length > 0 && (
             <div className="mt-4">
               <div className="text-sm font-semibold">
                 Last full refresh, step by step{" "}
                 <span className="text-xs font-normal" style={{ color: "var(--mf-muted)" }}>
-                  ({whenText(lastFull.finished_at)}, {triggerText(lastFull.trigger)}, took {durationText(lastFull.elapsed_seconds)}
+                  ({whenText(lastFull.finished_at)}, {triggerText(lastFull.trigger)}{lateText(lastFull) ? `, ${lateText(lastFull)}` : ""}, took {durationText(lastFull.elapsed_seconds)}
                   {lastFull.result?.filled ? `, filled ${lastFull.result.filled.toLocaleString("en-IN")} NAVs for missed days` : ""})
                 </span>
               </div>
@@ -932,7 +942,7 @@ export default function DataManagementPage() {
               {status.backfill_status.last_error && <div className="mt-2"><Banner level="warning">Note: {status.backfill_status.last_error}</Banner></div>}
               <button
                 type="button"
-                disabled={status.backfill_status.should_stop || stopHistBackfillMut.isPending}
+                disabled={status.backfill_status.should_stop || stopHistBackfillMut.isPending || tokenMissing}
                 onClick={() => stopHistBackfillMut.mutate()}
                 className="mt-2 rounded-lg px-3 py-1.5 text-xs font-semibold disabled:opacity-50"
                 style={{ background: "var(--mf-danger)", color: "white" }}
@@ -945,8 +955,8 @@ export default function DataManagementPage() {
               {navEnd && <Banner level={navEnd.level}>{navEnd.text}</Banner>}
               <button
                 type="button"
-                disabled={busy || startHistBackfillMut.isPending}
-                title={busy ? busyText : undefined}
+                disabled={locked || startHistBackfillMut.isPending}
+                title={locked ? lockedText : undefined}
                 // Five chunks, not four: chunks are fixed 89-day ranges now (so checkpoints match
                 // from one day to the next), and the newest one only runs up to today -- four
                 // would cover as little as 268 days.
@@ -971,8 +981,8 @@ export default function DataManagementPage() {
                 />
                 <button
                   type="button"
-                  disabled={!chunkCountData || busy || startHistBackfillMut.isPending}
-                  title={busy ? busyText : undefined}
+                  disabled={!chunkCountData || locked || startHistBackfillMut.isPending}
+                  title={locked ? lockedText : undefined}
                   onClick={() => startHistBackfillMut.mutate({ year: backfillStartYear })}
                   className="rounded-lg px-4 py-2 text-sm font-semibold disabled:opacity-50"
                   style={{ background: "var(--mf-accent)", color: "white" }}
@@ -997,8 +1007,8 @@ export default function DataManagementPage() {
                         startHistBackfillMut.mutate({ year: backfillStartYear, resume: false });
                       }
                     }}
-                    disabled={busy || startHistBackfillMut.isPending}
-                    title={busy ? busyText : undefined}
+                    disabled={locked || startHistBackfillMut.isPending}
+                    title={locked ? lockedText : undefined}
                     className="mt-2 rounded-lg px-3 py-1.5 text-xs font-semibold disabled:opacity-50"
                     style={{ background: "var(--mf-card-bg)", color: "var(--mf-fg)", border: "1px solid var(--mf-border)" }}
                   >
@@ -1045,7 +1055,7 @@ export default function DataManagementPage() {
               {status.ter_backfill_status.last_error && <div className="mt-2"><Banner level="warning">Note: {status.ter_backfill_status.last_error}</Banner></div>}
               <button
                 type="button"
-                disabled={status.ter_backfill_status.should_stop || stopTerBackfillMut.isPending}
+                disabled={status.ter_backfill_status.should_stop || stopTerBackfillMut.isPending || tokenMissing}
                 onClick={() => stopTerBackfillMut.mutate()}
                 className="mt-2 rounded-lg px-3 py-1.5 text-xs font-semibold disabled:opacity-50"
                 style={{ background: "var(--mf-danger)", color: "white" }}
@@ -1058,8 +1068,8 @@ export default function DataManagementPage() {
               {terEnd && <Banner level={terEnd.level}>{terEnd.text}</Banner>}
               <button
                 type="button"
-                disabled={busy || startTerBackfillMut.isPending}
-                title={busy ? busyText : undefined}
+                disabled={locked || startTerBackfillMut.isPending}
+                title={locked ? lockedText : undefined}
                 onClick={() => startTerBackfillMut.mutate(12)}
                 className="rounded-lg px-4 py-2 text-sm font-semibold disabled:opacity-50"
                 style={{ background: "var(--mf-accent)", color: "white" }}
@@ -1081,8 +1091,8 @@ export default function DataManagementPage() {
                 />
                 <button
                   type="button"
-                  disabled={!terMonths || busy || startTerBackfillMut.isPending}
-                  title={busy ? busyText : undefined}
+                  disabled={!terMonths || locked || startTerBackfillMut.isPending}
+                  title={locked ? lockedText : undefined}
                   onClick={() => startTerBackfillMut.mutate(terMonths)}
                   className="rounded-lg px-4 py-2 text-sm font-semibold disabled:opacity-50"
                   style={{ background: "var(--mf-accent)", color: "white" }}
@@ -1103,7 +1113,7 @@ export default function DataManagementPage() {
           <h3 className="mt-8 text-base font-bold border-t pt-4" style={{ borderColor: "var(--mf-border)" }}>
             Factor proxy funds
           </h3>
-          <FactorProxyEditor lastNavs={quality ? { factor_market_last_nav: quality.factor_market_last_nav, factor_momentum_last_nav: quality.factor_momentum_last_nav } : undefined} />
+          <FactorProxyEditor locked={tokenMissing ? lockedText : undefined} lastNavs={quality ? { factor_market_last_nav: quality.factor_market_last_nav, factor_momentum_last_nav: quality.factor_momentum_last_nav } : undefined} />
 
         </div>
       )}
@@ -1116,7 +1126,8 @@ export default function DataManagementPage() {
           </div>
           <p className="text-xs" style={{ color: "var(--mf-muted)" }}>
             A live push (Server-Sent Events) of what this app&apos;s background processes are doing right now -- NAV sync, TER sync, TER backfill, the
-            multi-year NAV backfill, summary recompute, and anything else that logs.
+            multi-year NAV backfill, summary recompute, and anything else that logs. Page requests are left out (they filled the last 500 lines
+            within hours); a request that fails on the server still shows, as a warning.
           </p>
           <div className="mt-2 flex flex-wrap items-center gap-3">
             <label className="flex flex-col gap-1 text-xs font-medium" style={{ color: "var(--mf-muted)" }}>

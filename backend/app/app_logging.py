@@ -112,8 +112,17 @@ def _traceback_text(record: logging.LogRecord) -> Optional[str]:
     return text if len(text) <= _MAX_TRACEBACK_CHARS else "…" + text[-_MAX_TRACEBACK_CHARS:]
 
 
+#: Loggers whose INFO lines stay out of the activity log. "access" writes one line per HTTP
+#: request, so an open Data Management tab alone added lines every 30 s, and by morning the
+#: 500-line buffer held page requests instead of the night's sync. They still reach `docker
+#: logs`, and a failed request is logged as a warning (main.py), so it still shows here.
+_QUIET_INFO_LOGGERS = frozenset({"access"})
+
+
 class _RingBufferHandler(logging.Handler):
     def emit(self, record: logging.LogRecord) -> None:
+        if record.name in _QUIET_INFO_LOGGERS and record.levelno < logging.WARNING:
+            return
         try:
             entry = {
                 "time": datetime.datetime.fromtimestamp(record.created),

@@ -45,6 +45,28 @@ export function nextScheduledRun(nowMs: number): { kind: "full" | "nav"; label: 
   return { ...next, at: next.at / 1000 };
 }
 
+/** How long after its slot a scheduled run may start and still count as on time: the
+ *  daemon checks every 30 s, and a run can queue briefly behind another job. */
+const LATE_AFTER_MIN = 10;
+
+/** "started 9 h 55 min late" for a scheduled run that began well after its slot, or "".
+ *  A run is late when the PC was asleep or off at that time: the daemon runs the missed
+ *  job as soon as it wakes, still labelled "nightly, 00:05" -- the 18 Nov refresh started
+ *  at 10:00 IST, and nothing on the page said so. */
+export function lateText(r: Pick<SyncJobRecord, "trigger" | "started_at"> | null | undefined): string {
+  const m = /^scheduled_(\d{2}):(\d{2})$/.exec(r?.trigger ?? "");
+  if (!m || r?.started_at == null || !Number.isFinite(r.started_at)) return "";
+  const startedIst = r.started_at * 1000 + IST_OFFSET_MS;
+  // The latest occurrence of the slot at or before the start, so a 23:30 run that began
+  // just after midnight is measured from the evening before.
+  let slot = startedIst - (startedIst % 86_400_000) + (Number(m[1]) * 60 + Number(m[2])) * 60_000;
+  if (slot > startedIst) slot -= 86_400_000;
+  const mins = Math.round((startedIst - slot) / 60_000);
+  if (mins < LATE_AFTER_MIN) return "";
+  const h = Math.floor(mins / 60);
+  return `started ${h ? `${h} h ${mins % 60} min` : `${mins} min`} late`;
+}
+
 /** "in 3 h 20 min" / "in 12 min". */
 export function untilText(epochSeconds: number, nowMs: number): string {
   const mins = Math.max(0, Math.round((epochSeconds * 1000 - nowMs) / 60_000));

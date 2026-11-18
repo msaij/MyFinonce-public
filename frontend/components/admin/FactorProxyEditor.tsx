@@ -21,7 +21,8 @@ const SLOTS: { key: string; label: string; help: string; navKey?: "factor_market
 /** Editor for the funds that stand in for the market and momentum factors in Quant's
  *  factor attribution and Holdings' risk tab. Both of those tell the user to come here
  *  by name when a proxy has no NAV data for the window they asked for. */
-export function FactorProxyEditor({ lastNavs }: { lastNavs?: Record<string, string | null> }) {
+/** `locked`: why saving is not possible right now (no admin token), or undefined. */
+export function FactorProxyEditor({ lastNavs, locked }: { lastNavs?: Record<string, string | null>; locked?: string }) {
   const queryClient = useQueryClient();
   const { data, isLoading, isError, error } = useQuery({ queryKey: ["factor-proxies"], queryFn: getFactorProxies });
   const [draft, setDraft] = useState<Record<string, string>>({});
@@ -87,7 +88,8 @@ export function FactorProxyEditor({ lastNavs }: { lastNavs?: Record<string, stri
       <div className="mt-3 flex flex-wrap items-center gap-3">
         <button
           type="button"
-          disabled={!changed || invalid || save.isPending}
+          disabled={!changed || invalid || save.isPending || !!locked}
+          title={locked}
           onClick={() => save.mutate()}
           className="rounded-lg px-4 py-2 text-sm font-semibold disabled:opacity-50"
           style={{ background: "var(--mf-accent)", color: "white" }}

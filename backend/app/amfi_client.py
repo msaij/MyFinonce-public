@@ -348,6 +348,8 @@ class AmfiClient:
         # the fallback indices above, which say where a column *usually* is -- not that this
         # file carries it -- so they can never count as AMFI having reported the column.
         header_seen = False
+        # Rows of schemes not yet launched, skipped below; counted so the log says so.
+        placeholder_rows = 0
 
         for line in raw_text.splitlines():
             line_count += 1
@@ -486,6 +488,18 @@ class AmfiClient:
             except (ValueError, IndexError, TypeError):
                 continue
 
+            # A scheme AMFI lists before it has launched: no ISIN in either column and a NAV
+            # of 0. That 0 is a placeholder, not a price -- stored, it failed the data audit
+            # every day and would read as a fall to nothing the day before the first real NAV
+            # (PGIM India Money Market Fund's eight plans, listed this way through Nov 2026).
+            # The row is skipped whole; the scheme arrives with its first real NAV. A
+            # segregated portfolio of written-off paper also publishes 0, often with no ISIN,
+            # but that 0 is its true value, and it is named as one -- the same test the audit
+            # and the screener use.
+            if nav_val <= 0 and isin is None and not has_reinvest_isin and "segregat" not in scheme_name.lower():
+                placeholder_rows += 1
+                continue
+
             # Normalize Plan. AMFI leaves the Plan column blank for ~40% of rows, and for
             # those the name usually carries no hint either. This used to answer "Regular"
             # for all of them, which is a guess stated as fact: it mislabels every Direct
@@ -565,3 +579,6 @@ class AmfiClient:
             }
 
             yield scheme_meta, nav_record
+
+        if placeholder_rows:
+            logger.info(f"parse_amfi_nav_lines: skipped {placeholder_rows:,} row(s) with NAV 0 and no ISIN (schemes listed before launch).")

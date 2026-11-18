@@ -419,3 +419,35 @@ Scheme Code;Scheme Name;ISIN;Net Asset Value;Date
 111111;Test Fund - Direct Plan - Growth;INF000009;125.4321;01-Feb-2025
 """
     assert _isin_by_code(text)[111111] == "INF000009"
+
+
+# AMFI's current eight-column layout, with the rows that matter for the not-yet-launched
+# rule: a PGIM plan listed before launch (no ISIN, NAV 0), a segregated portfolio of
+# written-off paper (no ISIN, NAV 0 -- its true value), a segregated portfolio with an
+# ISIN, and an ordinary scheme.
+PLACEHOLDER_ROWS = """Open Ended Schemes ( Debt Scheme - Money Market Fund )
+
+Test Mutual Fund
+
+Scheme Code;ISIN Div Payout/ISIN Growth;ISIN Div Reinvestment;Scheme Name;Plan;Option;Net Asset Value;Date
+152114;-;-;PGIM India Money Market Fund;Direct Plan;Direct Growth;0;17-Nov-2026
+148432;-;-;UTI - Credit Risk Fund (Segregated - 07072020);;;0;14-Jul-2020
+170001;INF000009;-;Test Fund (Segregated Portfolio 1);Direct Plan;Growth;0;17-Nov-2026
+170002;INF000010;-;Test Money Market Fund;Direct Plan;Growth;1043.2100;17-Nov-2026
+"""
+
+
+def test_a_zero_nav_with_no_isin_is_skipped_as_not_yet_launched():
+    codes = {meta["scheme_code"] for meta, _ in _parse(PLACEHOLDER_ROWS)}
+    assert 152114 not in codes
+
+
+def test_a_segregated_portfolio_keeps_its_zero_nav():
+    navs = {nav["scheme_code"]: nav["nav"] for _, nav in _parse(PLACEHOLDER_ROWS)}
+    assert navs[148432] == 0.0  # no ISIN, but named as segregated
+    assert navs[170001] == 0.0  # has an ISIN
+
+
+def test_an_ordinary_scheme_is_unaffected_by_the_placeholder_rule():
+    navs = {nav["scheme_code"]: nav["nav"] for _, nav in _parse(PLACEHOLDER_ROWS)}
+    assert navs[170002] == 1043.21
