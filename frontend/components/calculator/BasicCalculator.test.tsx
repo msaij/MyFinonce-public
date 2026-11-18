@@ -48,6 +48,15 @@ describe("BasicCalculator keys", () => {
     return notPrevented;
   };
 
+  it("keeps the end of a long sum in view as keypad keys add to it", () => {
+    Object.defineProperty(display(), "scrollWidth", { configurable: true, value: 900 });
+    act(() => keypad("7").click());
+    expect(display().scrollLeft).toBe(900);
+    key(document.body, "8");
+    expect(expression()).toBe("78");
+    expect(display().scrollLeft).toBe(900);
+  });
+
   it("leaves Enter, Escape and Delete on a focused button elsewhere on the page to that button", () => {
     for (const k of ["2", "+", "2"]) key(document.body, k);
     outside.focus();

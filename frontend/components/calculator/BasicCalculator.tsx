@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 
 import { applyKey, applyKeyAt, asOperand, calculateNewCursor, evaluate, filterTyped, formatExpression, formatNumber, plainNumber, readPaste } from "@/lib/calculators/expression";
 import { percentChange, percentOf, percentShare } from "@/lib/calculators/percent";
@@ -72,6 +72,14 @@ export function BasicCalculator() {
       };
     }
   }, []);
+
+  // A sum longer than the display: keep the end in view while the caret is there. A keypad
+  // click or a key typed with the display unfocused changes the text without the browser
+  // scrolling to it, so the display would go on showing the start of the sum.
+  useLayoutEffect(() => {
+    const el = inputRef.current;
+    if (el && selectionRef.current.start >= el.value.length) el.scrollLeft = el.scrollWidth;
+  }, [expr]);
 
   const closeBrackets = (e: string) => e + ")".repeat(Math.max(0, (e.match(/\(/g) ?? []).length - (e.match(/\)/g) ?? []).length));
 
