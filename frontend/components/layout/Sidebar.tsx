@@ -33,7 +33,7 @@ interface NavItem {
 
 // A group with no title renders its links without a heading: standalone pages that belong to no domain.
 const NAV_GROUPS: { title: string | null; items: NavItem[] }[] = [
-  { title: null, items: [{ href: "/calculator", label: "Calculator", icon: "calculator" }] },
+  { title: null, items: [{ href: "/calculator", label: "Tools", icon: "calculator" }] },
   { title: "Stock Market", items: [{ href: "/nse-ipo", label: "NSE IPO", icon: "ipo" }] },
   {
     title: "Mutual Funds",
@@ -132,7 +132,7 @@ export function Sidebar({ open = false, onClose }: { open?: boolean; onClose?: (
                   onClick={onClose}
                   aria-current={active ? "page" : undefined}
                   title={[item.title, shortcutFor(item.href) ? `Shortcut: F then ${shortcutFor(item.href)!.toUpperCase()}` : ""].filter(Boolean).join(" · ") || undefined}
-                  className="flex items-center gap-2.5 rounded-lg px-3 py-1.5 text-sm transition-colors hover:bg-black/5 dark:hover:bg-white/5"
+                  className="flex items-center gap-2.5 rounded-lg px-3 py-1.5 text-sm transition-colors hover:bg-black/5"
                   style={{
                     background: active ? "var(--mf-accent-bg)" : undefined,
                     color: active ? "var(--mf-accent)" : "var(--mf-fg)",

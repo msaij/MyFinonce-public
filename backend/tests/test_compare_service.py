@@ -234,6 +234,35 @@ def test_compare_endpoint_rejects_more_than_eight_funds_and_names_unknown_codes(
     assert unknown["status"] == "not_found"
 
 
+def test_a_failed_snapshot_or_ter_read_is_shown_but_not_cached(client, monkeypatch):
+    """Both loaders turned any error into an empty answer, and the comparison built on it was
+    cached for the whole TTL: one database blip hid TER, AUM and AMFI's returns for a day."""
+    end = DATES[-1]
+    real_snapshot, real_ter = cmp._load_snapshot, cmp._load_ter_history
+    calls = []
+
+    def failing_snapshot(codes):
+        calls.append("snapshot")
+        return None
+
+    monkeypatch.setattr(cmp, "_load_snapshot", failing_snapshot)
+    first = cmp.compare_funds([111, 222], end - datetime.timedelta(days=90), end)
+    assert {f["scheme_code"] for f in first["funds"]} == {111, 222}, "still answered"
+    cmp.compare_funds([111, 222], end - datetime.timedelta(days=90), end)
+    assert calls == ["snapshot", "snapshot"], "not cached: the second request read again"
+
+    monkeypatch.setattr(cmp, "_load_snapshot", lambda codes: calls.append("ok") or real_snapshot(codes))
+    monkeypatch.setattr(cmp, "_load_ter_history", lambda codes, hi: None)
+    cmp.compare_funds([111, 222], end - datetime.timedelta(days=90), end)
+    cmp.compare_funds([111, 222], end - datetime.timedelta(days=90), end)
+    assert calls.count("ok") == 2, "a failed TER read is not cached either"
+
+    monkeypatch.setattr(cmp, "_load_ter_history", real_ter)
+    cmp.compare_funds([111, 222], end - datetime.timedelta(days=90), end)
+    cmp.compare_funds([111, 222], end - datetime.timedelta(days=90), end)
+    assert calls.count("ok") == 3, "once both reads succeed, the answer is cached"
+
+
 def test_nav_history_route_is_not_shadowed_by_compare(client):
     assert client.get("/api/schemes/nav-history?codes=111").status_code == 200
     assert client.get("/api/schemes/111/profile").status_code == 200
@@ -353,3 +382,29 @@ def test_correlation_uses_weekly_returns_when_the_period_allows_it():
     assert daily_raw < 0.2 and out["matrix"][0][1] > 0.6
     short = cmp.correlation_matrix({1: same.iloc[:60], 2: lagged.iloc[:60]})
     assert short["basis"] == "daily" and short["n_obs"][0][1] == 59
+
+
+def test_across_a_unit_split_returns_read_adjusted_and_navs_show_as_amfi_published_them(client):
+    """A 10:1 split inside the window: the return must read across it (the adjusted series),
+    and the Start NAV the table shows is the one AMFI published that day, not 1/10th of it."""
+    days = [d for d in DATES if d.weekday() < 5][-30:]
+    split_at = 15
+    con = connection.get_connection()
+    try:
+        con.execute("INSERT INTO schemes (scheme_code, scheme_name, fund_house, category, plan_type, option_type) "
+                    "VALUES (444, 'Delta Mid Cap Fund', 'Delta AMC', 'Equity Scheme - Mid Cap Fund', 'Direct', 'Growth')")
+        con.executemany("INSERT INTO nav_history (scheme_code, nav_date, nav) VALUES (%s, %s, %s)",
+                        [(444, d, (200.0 + i) if i < split_at else (200.0 + i) / 10) for i, d in enumerate(days)])
+    finally:
+        con.close()
+    assert db.record_nav_split_events() == {"applied": 1, "review": 0}
+    cmp._compare_cached.cache_clear()
+
+    body = client.get(f"/api/schemes/compare?codes=444,111&start={days[0]}&end={days[-1]}").json()
+    fund = next(f for f in body["funds"] if f["scheme_code"] == 444)
+    assert fund["common"]["start_nav"] == pytest.approx(200.0), "as published, before the split"
+    assert fund["common"]["end_nav"] == pytest.approx((200.0 + 29) / 10)
+    # (229 / 10) / (200 * (21.5 / 214)) - 1: the split's own ratio carries the series across it.
+    ratio = ((200.0 + split_at) / 10) / (200.0 + split_at - 1)
+    assert fund["common"]["return_pct"] == pytest.approx(((229.0 / 10) / (200.0 * ratio) - 1) * 100, abs=1e-3)
+    assert fund["series"][0][2] == pytest.approx(200.0) and fund["series"][0][1] == pytest.approx(200.0 * ratio, abs=1e-3)

@@ -43,9 +43,12 @@ def _seed(schemes, navs=(), ter_rows=()):
         rows = list(navs) + [(s[0], RECENT, 10.0) for s in schemes if s[0] not in explicit]
         con.executemany("INSERT INTO nav_history (scheme_code, nav_date, nav) VALUES (%s, %s, %s)", rows)
         if ter_rows:
+            # (code, from, to, total) or (code, from, to, total, base, brokerage, transaction, levies)
             con.executemany(
-                "INSERT INTO ter_history (scheme_code, ter_date, valid_to, total_ter_pct) VALUES (%s, %s, %s, %s)",
-                list(ter_rows))
+                """INSERT INTO ter_history (scheme_code, ter_date, valid_to, total_ter_pct, base_expense_ratio_pct,
+                       brokerage_cost_pct, transaction_cost_pct, statutory_levies_pct)
+                   VALUES (%s, %s, %s, %s, %s, %s, %s, %s)""",
+                [tuple(r) + (None,) * (8 - len(r)) for r in ter_rows])
     finally:
         con.close()
     db.refresh_summary_table()
@@ -72,6 +75,14 @@ def _clean_schemes():
     ]
 
 
+def _clean_ter_rows():
+    # The history each clean scheme's official TER was copied from, as the TER sync writes it.
+    fresh = TODAY - datetime.timedelta(days=5)
+    start = fresh - datetime.timedelta(days=30)
+    return [(101, start, fresh, 0.5, 0.3, 0.1, 0.05, 0.05), (102, start, fresh, 1.5),
+            (103, start, fresh, 0.5), (104, start, fresh, 1.5)]
+
+
 def _clean_navs():
     # A segregated portfolio of written-off paper publishes exactly 0: true, not corrupt.
     return [(111, RECENT, 0.0)]
@@ -90,7 +101,7 @@ def test_latest_is_empty_before_any_run(pg_db):
 
 
 def test_clean_dataset_has_no_errors_and_no_warnings(pg_db):
-    _seed(_clean_schemes(), _clean_navs())
+    _seed(_clean_schemes(), _clean_navs(), _clean_ter_rows())
     run = data_audit.run_data_audit(trigger="test")
     checks = _by_name(run)
 
@@ -111,6 +122,8 @@ def test_every_broken_row_is_caught(pg_db):
     broken = [
         # 1. reinvestment ISIN on a scheme labelled Growth
         _scheme(201, "Broken ISIN Fund", "Regular", "Growth", "INF000B01011", "INF000B01029"),
+        # ... but not one whose reinvestment column only repeats its own ISIN (a Bonus option)
+        _scheme(224, "Bonus Option Fund", "Regular", "Other", "INF000B01185", "INF000B01185"),
         # 3. plan contradicts name, both ways
         _scheme(202, "Mislabel Fund - Direct Plan - Growth", "Regular", "Growth", "INF000B01037"),
         _scheme(203, "Other Fund - Regular Plan - Growth", "Direct", "Growth", "INF000B01045"),
@@ -311,3 +324,115 @@ def test_runs_without_a_summary_table(pg_db):
         con.close()
     run = data_audit.run_data_audit()
     assert run["summary"]["check_failures"] == 0
+
+
+def _last_month():
+    first_this = TODAY.replace(day=1)
+    hi = first_this - datetime.timedelta(days=1)
+    return hi.replace(day=1), hi
+
+
+def test_ter_checks_catch_what_the_repair_of_2026_11_22_found(pg_db):
+    """The audit read only current TERs, never their history, and stayed silent through a month
+    missing ~15,000 TER days and months of 0% ETF history; its bounds check meanwhile flagged
+    137 funds whose only excess was statutory levies passed through at actuals."""
+    fresh = TODAY - datetime.timedelta(days=5)
+    stale = TODAY - datetime.timedelta(days=60)
+    lo, hi = _last_month()
+    schemes = [
+        # High only by statutory levies (quant's new index funds): counted, not flagged.
+        _scheme(401, "New Index Fund", "Regular", "Growth", "INF000E01011", None, 11.55, "official", fresh,
+                (0.66, 0.09, 0.23, 10.57)),
+        # Above the ceiling before levies: flagged.
+        _scheme(402, "Overcharging Fund", "Regular", "Growth", "INF000E01029", None, 3.6, "official", fresh,
+                (3.3, 0.1, 0.1, 0.1)),
+        # An official 0%: flagged.
+        _scheme(403, "Zero Column ETF", "Regular", "Growth", "INF000E01037", None, 0.0, "official", fresh),
+        # Last month with a 7-weekday hole: flagged. One weekday missing: not.
+        _scheme(404, "Holey History Fund", "Direct", "Growth", "INF000E01045", None, 0.5, "official", fresh),
+        _scheme(405, "Holiday Gap Fund", "Direct", "Growth", "INF000E01052", None, 0.5, "official", fresh),
+        # 0% history for a fund charging 0.4% now: listed.
+        _scheme(406, "Zero History ETF", "Direct", "Growth", "INF000E01060", None, 0.4, "official", fresh),
+        # Stale official TER on a scheme with no plan label: counted as such.
+        _scheme(407, "Unlabelled Liquid Fund", None, "Growth", "INF000E01078", None, 0.2, "official", stale),
+        # A fund that publishes on business days only (DSP's), with no TER on four holidays on
+        # which it had no NAV either: not a gap.
+        _scheme(408, "Business Days Fund", "Direct", "Growth", "INF000E01086", None, 0.5, "official", fresh),
+    ]
+    first_weekday = lo
+    while first_weekday.isoweekday() > 5:
+        first_weekday += datetime.timedelta(days=1)
+    hole_start = first_weekday + datetime.timedelta(days=7)  # a Monday-to-Monday stretch inside the month
+    hole_end = hole_start + datetime.timedelta(days=8)       # 9 days: always 5 or more weekdays
+    single = first_weekday + datetime.timedelta(days=14)
+    while single.isoweekday() > 5:
+        single += datetime.timedelta(days=1)
+    month_days = [lo + datetime.timedelta(days=i) for i in range((hi - lo).days + 1)]
+    weekdays = [d for d in month_days if d.isoweekday() <= 5]
+    holidays = set(weekdays[3:7])  # four weekdays the business-days fund was shut
+    ter_rows = [
+        (404, lo, hole_start - datetime.timedelta(days=1), 0.5),
+        (404, hole_end + datetime.timedelta(days=1), hi, 0.5),
+        (405, lo, single - datetime.timedelta(days=1), 0.5),
+        (405, single + datetime.timedelta(days=1), hi, 0.5),
+        (406, TODAY - datetime.timedelta(days=100), TODAY - datetime.timedelta(days=71), 0.0),
+        (406, TODAY - datetime.timedelta(days=70), TODAY - datetime.timedelta(days=1), 0.4),
+    ] + [(408, d, d, 0.5) for d in weekdays if d not in holidays]
+    # NAVs on every weekday for the funds open every weekday; none on the four holidays for 408.
+    navs = ([(code, d, 10.0) for code in (404, 405) for d in weekdays]
+            + [(408, d, 10.0) for d in weekdays if d not in holidays])
+    _seed(schemes, navs, ter_rows)
+    c = _by_name(data_audit.run_data_audit(trigger="test"))
+
+    assert _codes(c["ter_out_of_bounds"]) == {402}
+    assert c["ter_out_of_bounds"]["detail"]["above_ceiling_only_by_statutory_levies"] == 1
+    assert _codes(c["zero_official_ter"]) == {403}
+    assert _codes(c["ter_history_gaps"]) == {404}
+    expected = sum(1 for i in range((hole_end - hole_start).days + 1)
+                   if (hole_start + datetime.timedelta(days=i)).isoweekday() <= 5)
+    assert expected >= 3 and c["ter_history_gaps"]["samples"][0]["values"]["missing_days"] == expected
+    assert _codes(c["zero_ter_history"]) == {406}
+    assert c["zero_ter_history"]["samples"][0]["values"]["zero_days"] == 30
+    assert c["zero_ter_history"]["severity"] == "info"
+    assert _codes(c["stale_official_ter"]) == {407}
+    assert c["stale_official_ter"]["detail"]["no_plan_label"] == 1
+
+
+def test_current_ter_that_drifted_from_its_history_is_caught(pg_db):
+    """The current TER is copied from ter_history by a second write after the history write
+    commits; a failure between them leaves the page showing an older figure than history holds."""
+    fresh = TODAY - datetime.timedelta(days=5)
+    earlier = TODAY - datetime.timedelta(days=40)
+    start = TODAY - datetime.timedelta(days=60)
+    schemes = [
+        # In step: history row covers the as-of date with the same figures and parts.
+        _scheme(501, "In Step Fund", "Direct", "Growth", "INF000F01011", None, 0.5, "official", fresh,
+                (0.3, 0.1, 0.05, 0.05)),
+        # The copy never happened: history has a newer disclosure than the TER shown.
+        _scheme(502, "Behind Fund", "Direct", "Growth", "INF000F01029", None, 0.6, "official", earlier),
+        # Official, but no history row covers its as-of date.
+        _scheme(503, "No History Fund", "Direct", "Growth", "INF000F01037", None, 0.7, "official", fresh),
+        # Same date, different figure.
+        _scheme(504, "Mismatch Fund", "Direct", "Growth", "INF000F01045", None, 0.8, "official", fresh),
+        # Same total, but a part differs.
+        _scheme(505, "Parts Mismatch Fund", "Direct", "Growth", "INF000F01052", None, 0.5, "official", fresh,
+                (0.3, 0.1, 0.05, 0.05)),
+        # Not official: never checked, history or not.
+        _scheme(506, "Estimated TER Fund", "Direct", "Growth", "INF000F01060", None, 1.0, "estimated", fresh),
+    ]
+    ter_rows = [
+        (501, start, fresh, 0.5, 0.3, 0.1, 0.05, 0.05),
+        (502, start, earlier, 0.6),
+        (502, earlier + datetime.timedelta(days=1), fresh, 0.55),
+        (504, start, fresh, 0.75),
+        (505, start, fresh, 0.5, 0.35, 0.05, 0.05, 0.05),
+    ]
+    _seed(schemes, ter_rows=ter_rows)
+    check = _by_name(data_audit.run_data_audit(trigger="test"))["current_ter_vs_history"]
+
+    assert check["severity"] == "warning" and check["status"] == "flagged"
+    kinds = {s["scheme_code"]: s["values"]["kind"] for s in check["samples"]}
+    assert kinds == {502: "behind_history", 503: "no_history", 504: "value_mismatch", 505: "value_mismatch"}
+    assert check["detail"] == {"behind_history": 1, "no_history": 1, "value_mismatch": 2}
+    behind = next(s["values"] for s in check["samples"] if s["scheme_code"] == 502)
+    assert behind["history_last_day"] == fresh.isoformat() and behind["current_as_of"] == earlier.isoformat()

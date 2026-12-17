@@ -66,6 +66,9 @@ MIN_ANNUALISE_DAYS = 30
 TRADE_EPSILON = 0.005
 
 
+XIRR_DAYS_PER_YEAR = 365.0
+
+
 def xirr(cash_flows: List[Tuple[datetime.date, float]], guess: float = 0.1) -> Optional[float]:
     """Money-weighted annualized return via Newton-Raphson on the NPV function, with a
     bisection fallback. Returns None if the flows don't converge to a sane, well-defined
@@ -77,7 +80,9 @@ def xirr(cash_flows: List[Tuple[datetime.date, float]], guess: float = 0.1) -> O
         return None  # no sign change: not a solvable investment cash-flow series
 
     t0 = flows[0][0]
-    years = [(d - t0).days / 365.25 for d, _ in flows]
+    # A 365-day year: Excel's XIRR, and so the CAMS/KFintech and AMC statements an owner checks
+    # these figures against. 365.25 put every rate about 0.009 points away from them at 12%.
+    years = [(d - t0).days / XIRR_DAYS_PER_YEAR for d, _ in flows]
     amounts = [cf for _, cf in flows]
 
     def npv(rate: float) -> float:

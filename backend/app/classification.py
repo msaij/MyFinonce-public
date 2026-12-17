@@ -88,8 +88,11 @@ _INTL = re.compile(r"nasdaq|s&p ?500|sp ?500|nyse|fang|global|international|over
                    r"emerging market", re.I)
 _GOLD = re.compile(r"\bgold\b|\bsilver\b|commodit", re.I)
 _CASH = re.compile(r"liquid fund|overnight fund|money market", re.I)
-_DEBT_NAME = re.compile(r"gilt|g-?sec|\bsdl\b|bond|debt|crisil ibx|nifty .*(psu|aaa|sdl|g-sec)|target maturity|"
-                        r"treasury|t-?bill|corporate|psu|bharat bond|liquid|money market|overnight|income", re.I)
+# "PSU" alone is not debt: Nifty PSU Bank, BSE PSU and Railways PSU are equity indices, and 27
+# such index funds and ETFs read as Debt while it was (2026-11-24). Debt says "PSU Bond" or
+# "Banking & PSU".
+_DEBT_NAME = re.compile(r"gilt|g-?sec|\bsdl\b|bond|debt|crisil ibx|nifty .*(psu bond|aaa|sdl|g-sec)|target maturity|"
+                        r"treasury|t-?bill|corporate|banking (?:and|&) psu|bharat bond|liquid|money market|overnight|income", re.I)
 
 
 def classify(category: Optional[str], broad_category: Optional[str], scheme_name: Optional[str]) -> str:
@@ -283,6 +286,19 @@ _FOF_TYPES = [
 
 def _first(rules, text: str) -> Optional[str]:
     return next((label for label, rx in rules if rx.search(text)), None)
+
+
+def shares_peer_groups_across_categories(sebi_cat: Optional[str]) -> bool:
+    """Whether a SEBI category's schemes can share a peer group with another category's: an
+    index fund, an ETF and a fund of funds can all "Track Nifty 50", and an overseas fund is
+    "International: ..." whether filed as an index fund, an FoF or Sectoral/Thematic. A
+    caller gathering a fund's peers by category must gather all of these together, or it
+    ranks against part of the group (Compare did: a Nifty 50 index fund 12th of 26, the same
+    fund 16th of 30 on the Leaders page, which ranks against the whole group)."""
+    if not sebi_cat:
+        return False
+    return (sebi_cat in _INDEX_CATEGORIES or sebi_cat in _FOF_CATEGORIES
+            or sebi_cat.replace(" ", "").lower() == "sectoral/thematic")
 
 
 def peer_group(category: Optional[str], scheme_name: Optional[str]) -> Optional[str]:

@@ -84,6 +84,15 @@ describe("series shaping", () => {
     expect((fig.layout.yaxis as { ticksuffix?: string }).ticksuffix).toBe("%");
   });
 
+  it("grows on the split-adjusted NAV across a 10:1 split but shows AMFI's published NAV on hover", () => {
+    // Published 152.38 the day before a 10:1 split; adjusted onto today's units it reads 15.238.
+    const split = fund(3, { series: [["2026-08-26", 15.1, 151.0], ["2026-08-27", 15.238, 152.38], ["2026-08-28", 15.34, 15.34]] });
+    const line = fundLine(split, "nav", 10000);
+    expect(line[2][1]).toBeCloseTo((15.34 / 15.1 - 1) * 100, 9);
+    const trace = buildCompareFigure([split], "nav", 10000).data[0] as { customdata: number[] };
+    expect(trace.customdata).toEqual([151.0, 152.38, 15.34]);
+  });
+
   it("keeps a fund's colour by its position in the selection even when another fund has no line", () => {
     const fig = buildCompareFigure([fund(1, { common: null }), fund(2)], "return", 10000);
     expect(fig.data).toHaveLength(1);

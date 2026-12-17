@@ -149,3 +149,71 @@ def test_sync_daily_nav_refreshes_summary_table(db_con, monkeypatch):
     stats = db.get_market_overview_stats()
     assert stats["total_schemes"] == 2
     assert stats["min_date"] is not None and stats["min_date"] == stats["max_date"]
+
+
+class TestDailyFileChecks:
+    """The daily file overwrites a scheme's NAV for its date outright, so it is read against
+    what is stored before anything is written: a file whose NAVs moved implausibly en masse
+    is a misread one, and is refused whole."""
+
+    DAY = datetime.date(2026, 11, 20)
+
+    def _seed(self, n=200, nav=100.0):
+        con = connection.get_connection()
+        try:
+            con.executemany("INSERT INTO schemes (scheme_code, scheme_name) VALUES (%s, %s)",
+                            [(500000 + i, f"Fund {i}") for i in range(n)])
+            con.executemany("INSERT INTO nav_history (scheme_code, nav_date, nav) VALUES (%s, %s, %s)",
+                            [(500000 + i, self.DAY - datetime.timedelta(days=1), nav) for i in range(n)])
+        finally:
+            con.close()
+
+    def _file(self, navs):
+        lines = ["Open Ended Schemes ( Equity Scheme - Large Cap Fund )", "", "Test Mutual Fund", "",
+                 "Scheme Code;ISIN Div Payout/ ISIN Growth;ISIN Div Reinvestment;Scheme Name;Net Asset Value;Date"]
+        lines += [f"{500000 + i};INF{i:06d};-;Fund {i};{nav};{self.DAY:%d-%b-%Y}" for i, nav in navs.items()]
+        return "\n".join(lines) + "\n"
+
+    def _navs_on_day(self):
+        con = connection.get_connection()
+        try:
+            return dict(con.execute("SELECT scheme_code, nav FROM nav_history WHERE nav_date = %s", (self.DAY,)).fetchall())
+        finally:
+            con.close()
+
+    def _sync(self, monkeypatch, text):
+        monkeypatch.setattr(AmfiClient, "download_daily_report", lambda self: text)
+        return amfi_sync.sync_daily_nav("test", refresh_summary=False)
+
+    def test_an_ordinary_day_is_stored(self, db_con, monkeypatch):
+        self._seed()
+        ok, msg = self._sync(monkeypatch, self._file({i: 101.5 for i in range(200)}))
+        assert ok, msg
+        assert len(self._navs_on_day()) == 200
+
+    def test_a_few_unit_splits_do_not_stop_the_file(self, db_con, monkeypatch):
+        self._seed()
+        navs = {i: 101.5 for i in range(200)}
+        navs.update({i: 10.15 for i in range(20)})  # 20 schemes split 10:1 the same day
+        ok, msg = self._sync(monkeypatch, self._file(navs))
+        assert ok, msg
+
+    def test_a_file_that_moves_every_scheme_is_refused_and_nothing_is_written(self, db_con, monkeypatch):
+        """The shape of a misplaced column: every NAV off by an order of magnitude."""
+        self._seed()
+        ok, msg = self._sync(monkeypatch, self._file({i: 1015.0 for i in range(200)}))
+        assert ok is False
+        assert "was not stored" in msg and "200 of the 200 schemes" in msg
+        assert self._navs_on_day() == {}
+
+    def test_a_short_file_is_stored_but_reported_as_a_failure(self, db_con, monkeypatch):
+        """Merging cannot remove anything, so what the file has is kept; the failure makes it
+        visible and gets it fetched again."""
+        self._seed()
+        ok, msg = self._sync(monkeypatch, self._file({i: 101.5 for i in range(100)}))
+        assert ok is False and "looks incomplete" in msg
+        assert len(self._navs_on_day()) == 100
+
+    def test_a_first_sync_into_an_empty_database_is_not_judged(self, db_con, monkeypatch):
+        ok, msg = self._sync(monkeypatch, self._file({i: 101.5 for i in range(5)}))
+        assert ok, msg

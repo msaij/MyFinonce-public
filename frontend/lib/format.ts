@@ -19,12 +19,12 @@
  * is why axis/tick/legend/annotation text already theme correctly without
  * this constant -- this is only for trace lines/markers/shapes.
  *
- * Matches `--mf-muted` exactly (`#475569`, ~7.6:1 against this app's white
- * background) now that dark mode has been removed entirely (2026-09-12) --
- * there's only one background to clear a contrast minimum against, so this
- * no longer needs to be a dual-theme compromise value. (An earlier version
- * of this constant used `#64748B`, chosen to also stay legible against a
- * dark background that no longer exists.)
+ * Slate-600 (`#475569`, ~7.6:1 against this app's white background): one step
+ * lighter than the text token `--mf-muted` (slate-700, `#334155`), so a
+ * reference line stays quieter than the data and the text around it. Only one
+ * background to clear since dark mode was removed (2026-09-12). (An earlier
+ * version used `#64748B`, chosen to also stay legible against a dark background
+ * that no longer exists.)
  */
 export const CHART_MUTED_COLOR = "#475569";
 

@@ -31,6 +31,7 @@ import pytest
 
 from app.core import cache
 from app.db import connection
+from app.db import asset_class_index
 from app.db import queries as db
 
 
@@ -70,7 +71,9 @@ def test_init_db_creates_expected_tables(db_con):
     con = connection.get_connection()
     tables = {r[0] for r in con.execute("SELECT table_name FROM information_schema.tables WHERE table_schema = 'public'").fetchall()}
     con.close()
-    assert {"schemes", "nav_history", "ter_history", "summary_table", "sync_meta", "sync_checkpoint"} <= tables
+    assert {"schemes", "nav_history", "ter_history", "summary_table", "sync_meta"} <= tables
+    # The API's backfill checkpoints went with its backfills (migration 0016).
+    assert "sync_checkpoint" not in tables
 
 
 def _insert_unlabelled_scheme():
@@ -163,6 +166,36 @@ def test_refresh_summary_table_records_when_it_was_built(db_con):
 
     db.refresh_summary_table()
     assert db.get_data_quality()["summary_table_built_at"] >= built
+
+
+def test_a_failing_prewarm_does_not_roll_the_rebuild_back(db_con, monkeypatch):
+    """Any failed statement aborts a PostgreSQL transaction. The prewarm's bare try/except
+    swallowed the error but not the abort, so the commit after it rolled the rebuild back --
+    what a role that may not CREATE EXTENSION would get on every rebuild."""
+    con = connection.get_connection()
+    try:
+        con.execute("UPDATE nav_history SET nav = nav * 2 WHERE scheme_code = 111")
+    finally:
+        con.close()
+    real_execute = connection.PooledCursor.execute
+
+    def no_prewarm(self, query, params=None):
+        if "CREATE EXTENSION IF NOT EXISTS pg_prewarm" in str(query):
+            # Fails inside PostgreSQL, as the real refusal does, so the transaction is aborted.
+            return real_execute(self, "SELECT * FROM a_table_that_does_not_exist", None)
+        return real_execute(self, query, params)
+
+    monkeypatch.setattr(connection.PooledCursor, "execute", no_prewarm)
+    db.refresh_summary_table()
+    monkeypatch.undo()
+
+    con = connection.get_connection()
+    try:
+        latest = con.execute("SELECT latest_nav FROM summary_table WHERE scheme_code = 111").fetchone()[0]
+        stored = con.execute("SELECT nav FROM nav_history WHERE scheme_code = 111 ORDER BY nav_date DESC LIMIT 1").fetchone()[0]
+    finally:
+        con.close()
+    assert latest == pytest.approx(float(stored)), "the rebuild committed the doubled NAVs"
 
 
 def test_refresh_summary_table_computes_correct_returns(db_con):
@@ -311,12 +344,8 @@ def test_upsert_ter_history_staging_table_roundtrip(db_con):
     records2 = records.copy()
     records2.loc[0, "total_ter_pct"] = 1.55
     db.upsert_ter_history(records2)
-    # upsert_ter_history() doesn't call bump_data_version() -- a pre-existing gap in
-    # fetcher/db.py too (identical code there), not introduced by this rewrite; out of
-    # scope to fix during a dialect port. Clear the cache directly so this test verifies
-    # the DELETE+INSERT SQL itself, not that unrelated gap.
-    from app.core.cache import clear_all_caches
-    clear_all_caches()
+    # No manual cache clear: upsert_ter_history() bumps the data version itself, so the
+    # cached history above must already be gone.
     hist2 = db.get_scheme_ter_history(111)
     assert len(hist2) == 1
     assert hist2.iloc[0]["total_ter_pct"] == pytest.approx(1.55)
@@ -457,19 +486,6 @@ def test_kpis_all_available_full_universe_coverage(db_con):
     assert kpis["median_return"] == pytest.approx(7.0)
 
 
-def test_gainers_losers_all_available_window(db_con):
-    """Verifies get_gainers_losers does not exclude schemes based on age in large date windows."""
-    start = datetime.date(2008, 1, 1)
-    end = GLOBAL_MAX
-    gainers, losers = db.get_gainers_losers(start_date=start, end_date=end, top_n=5)
-    assert not gainers.empty
-    assert not losers.empty
-    assert 111 in gainers["scheme_code"].values
-    assert gainers[gainers["scheme_code"] == 111].iloc[0]["return_pct"] == pytest.approx(73.0)
-    assert 222 in losers["scheme_code"].values
-    assert losers[losers["scheme_code"] == 222].iloc[0]["return_pct"] == pytest.approx(0.0)
-
-
 def test_leaders_laggards_all_available_window(db_con):
     """Verifies get_advanced_leaders_dataframe computes accurately for any date window."""
     start = datetime.date(2008, 1, 1)
@@ -514,13 +530,6 @@ def test_zero_nav_or_non_positive_nav_cleanly_evaluates_null(db_con):
     assert len(df555) == 1
     assert pd.isna(df555.iloc[0]["period_return_pct"])
 
-    # Discontinued scheme outside window (scheme 333 stopped on 2025-01-15, query window 2025-02-01..2025-02-15)
-    g, l = db.get_gainers_losers(start_date=datetime.date(2025, 2, 1), end_date=datetime.date(2025, 2, 15))
-    assert 333 not in g["scheme_code"].values
-    assert 333 not in l["scheme_code"].values
-    assert 444 not in g["scheme_code"].values
-    assert 555 not in g["scheme_code"].values
-
 
 def test_inverted_date_range_normalization(db_con):
     """Verifies that start_date > end_date is gracefully auto-swapped across all queries."""
@@ -539,11 +548,6 @@ def test_inverted_date_range_normalization(db_con):
     kpi_norm = db.get_kpis(start_date=end, end_date=start)
     assert kpi_inv["advancers"] == kpi_norm["advancers"]
     assert kpi_inv["median_return"] == pytest.approx(kpi_norm["median_return"])
-
-    # Gainers / Losers
-    g_inv, l_inv = db.get_gainers_losers(start_date=start, end_date=end)
-    assert not g_inv.empty
-    assert 111 in g_inv["scheme_code"].values
 
     # Leaders
     leaders_inv = db.get_advanced_leaders_dataframe(start_date=start, end_date=end)
@@ -600,6 +604,20 @@ def test_screener_api_endpoints_all_available_window(db_con):
     assert row111_inv["period_return_pct"] == pytest.approx(73.0)
 
 
+def test_screener_refuses_a_plan_option_or_date_the_data_does_not_hold(db_con):
+    """Checked like the Overview's pickers: each distinct value was its own cache key, and a
+    typo got an empty table instead of an error."""
+    from fastapi.testclient import TestClient
+    from app.main import app
+
+    client = TestClient(app)
+    assert client.get("/api/screener?plan_type=Direct&option_type=Growth").status_code == 200
+    assert client.get("/api/screener?plan_type=All%20Plans").status_code == 200
+    assert client.get("/api/screener/kpis?plan_type=Drect").status_code == 422
+    assert client.get("/api/screener?option_type=x1").status_code == 422
+    assert client.get("/api/screener?start=1900-01-01").status_code == 422
+
+
 def test_normalize_date_range_flexible_formats():
     """Verifies _normalize_date_range parses alternative string formats, timestamps, and invalid input safely."""
     # Slash dates
@@ -646,6 +664,25 @@ def test_nav_history_single_sided_date_ranges(db_con):
     assert len(df_end_only) == 10
 
 
+def test_nav_history_is_cached_whatever_order_or_container_the_codes_come_in(db_con, monkeypatch):
+    """Every caller passes a list, which is not hashable: the cache used to call the loader
+    directly each time, so it never cached and never shared a query between requests."""
+    calls = []
+    real = db._fetchdf
+    monkeypatch.setattr(db, "_fetchdf", lambda cur: calls.append(1) or real(cur))
+
+    first = db.get_nav_history_dataframe([111, 222], start_date="2025-01-10")
+    again = db.get_nav_history_dataframe([222, 111], start_date="2025-01-10")
+    as_tuple = db.get_nav_history_dataframe((111, 222), start_date="2025-01-10")
+    assert len(calls) == 1
+    assert again is first and as_tuple is first
+    assert set(first["scheme_code"]) <= {111, 222} and not first.empty
+
+    db.get_nav_history_dataframe([111], start_date="2025-01-10")    # another set of funds: another query
+    assert len(calls) == 2
+    assert db.get_nav_history_dataframe([]).empty
+
+
 def test_nav_history_api_single_sided_dates(db_con):
     """Verifies /api/schemes/nav-history endpoint supports open-ended single-sided date queries."""
     from fastapi.testclient import TestClient
@@ -665,8 +702,24 @@ def test_nav_history_api_single_sided_dates(db_con):
     assert all(r["nav_date"] <= "2025-01-10" for r in rows2)
 
 
+def test_nav_history_api_refuses_bad_or_too_many_codes(db_con):
+    """A non-numeric code raised out of int() as a 500; and every NAV of every listed code
+    comes back, so the list is capped."""
+    from fastapi.testclient import TestClient
+    from app.main import app
+    from app.routers.schemes import MAX_NAV_HISTORY_CODES
+
+    client = TestClient(app)
+    assert client.get("/api/schemes/nav-history?codes=111,abc").status_code == 422
+    too_many = ",".join(str(c) for c in range(1, MAX_NAV_HISTORY_CODES + 2))
+    assert client.get(f"/api/schemes/nav-history?codes={too_many}").status_code == 422
+    # Repeats count once.
+    assert client.get("/api/schemes/nav-history?codes=" + ",".join(["111"] * 30)).status_code == 200
+
+
 def test_macro_trend_and_nav_history_inverted_date_ranges(db_con):
     """Verifies get_macro_asset_class_trend and get_nav_history_dataframe normalize inverted date ranges."""
+    asset_class_index.rebuild()
     start = datetime.date(2025, 1, 1)
     end = datetime.date(2025, 2, 15)
 
@@ -763,6 +816,54 @@ def test_idcw_payouts_and_late_launches_are_not_ranked(db_con):
     assert list(idcw["scheme_code"]) == [8301]
 
 
+def test_daily_statistics_are_computed_only_for_funds_that_can_be_ranked(db_con, monkeypatch):
+    """Only funds priced across the whole window are ranked, so only they pay for the daily
+    pass (volatility, drawdown, win rate). Over every scheme, "All Available" pushed 35M NAV
+    rows through it and timed out, for about 1.6k rankable funds. A partial-window fund still
+    has its return, and is still counted as left out."""
+    seen = {}
+    real = db._window_statistics
+
+    def spy(con, codes, *args):
+        seen["codes"] = set(codes)
+        return real(con, codes, *args)
+
+    monkeypatch.setattr(db, "_window_statistics", spy)
+    cache.clear_all_caches()
+    uni = db._leaders_universe(datetime.date(2025, 1, 1), GLOBAL_MAX, "1Y").set_index("scheme_code")
+
+    assert seen["codes"] == {111, 222}, "333 stopped publishing in January"
+    assert not uni.loc[333, "full_window"]
+    assert uni.loc[333, "period_return_pct"] == pytest.approx(7.0), "200 -> 214: its return still stands"
+    assert pd.isna(uni.loc[333, "annualized_vol_pct"])
+    assert uni.loc[111, "annualized_vol_pct"] > 0 and uni.loc[111, "max_drawdown_pct"] == pytest.approx(0.0)
+    df = db.get_advanced_leaders_dataframe(start_date=datetime.date(2025, 1, 1), end_date=GLOBAL_MAX)
+    assert df.attrs["exclusions"]["partial_window"] == 1
+
+
+def test_a_fund_with_months_without_a_nav_is_not_ranked(db_con):
+    """Priced at both ends of the window is not priced across it: UTI Ultra Short Term Fund
+    published nothing from April 2006 to September 2009, came back 128x higher, and topped the
+    peer ranking over All Available at +39,765%. A gap of a few weeks still counts."""
+    con = connection.get_connection()
+    con.execute(
+        "INSERT INTO schemes (scheme_code, scheme_name, fund_house, category, plan_type, option_type) VALUES "
+        "(666, 'Gappy Fund', 'Test AMC', 'Equity Scheme - Large Cap Fund', 'Direct', 'Growth'),"
+        "(667, 'Short Gap Fund', 'Test AMC', 'Equity Scheme - Large Cap Fund', 'Direct', 'Growth')")
+    # 666: the first and last five days only (a 64-day hole); 667: a 20-day hole.
+    rows = [(666, d, 10.0 + i) for i, d in enumerate(DATES) if i < 5 or i >= len(DATES) - 5]
+    rows += [(667, d, 10.0 + i) for i, d in enumerate(DATES) if not 20 <= i < 40]
+    con.executemany("INSERT INTO nav_history (scheme_code, nav_date, nav) VALUES (%s, %s, %s)", rows)
+    con.close()
+    db.refresh_summary_table()
+    cache.clear_all_caches()
+
+    df = db.get_advanced_leaders_dataframe(start_date=datetime.date(2025, 1, 1), end_date=GLOBAL_MAX)
+    assert 666 not in df["scheme_code"].values, "a 64-day hole: not priced across the window"
+    assert 667 in df["scheme_code"].values, "a 20-day hole: still a measured return"
+    assert df.attrs["exclusions"]["partial_window"] == 2, "666 and 333 are counted as left out"
+
+
 def test_volatility_is_annualised_at_the_rate_the_fund_actually_prices(db_con):
     """A liquid fund prices every calendar day; scaling its daily moves by sqrt(252) as if it
     priced on trading days only understated its volatility by about a sixth."""
@@ -776,6 +877,7 @@ def test_overview_macro_trend_api_inverted_dates(db_con):
     from fastapi.testclient import TestClient
     from app.main import app
 
+    asset_class_index.rebuild()
     client = TestClient(app)
     resp = client.get("/api/overview/macro-trend?start_date=2025-02-15&end_date=2025-01-01")
     assert resp.status_code == 200
@@ -1034,7 +1136,9 @@ class TestTerChangePointStorage:
             _ter_days(111, datetime.date(2026, 4, 1), 5, 0.50),
             _ter_days(111, datetime.date(2026, 4, 26), 5, 0.50),
         ])
-        db.upsert_ter_history(truth, authoritative=True)
+        # A deliberate repair: removing 20 of 30 days is far past what the write guard lets
+        # a routine sync delete (see TestTerWriteGuard), so the limits are lifted here.
+        db.upsert_ter_history(truth, authoritative=True, enforce_limits=False)
         assert _runs(111) == [
             (datetime.date(2026, 4, 1), datetime.date(2026, 4, 5), 0.50),
             (datetime.date(2026, 4, 26), datetime.date(2026, 4, 30), 0.50),
@@ -1086,6 +1190,183 @@ class TestTerChangePointStorage:
                 "AND %s BETWEEN ter_date AND valid_to", (row["ter_date"],)).fetchone()
             assert found is not None and float(found[0]) == pytest.approx(row["total_ter_pct"])
         con.close()
+
+
+def _all_ter_rows():
+    con = connection.get_connection()
+    rows = con.execute("SELECT * FROM ter_history ORDER BY scheme_code, ter_date").fetchall()
+    con.close()
+    return rows
+
+
+def _current_ter(code):
+    con = connection.get_connection()
+    row = con.execute("SELECT expense_ratio, ter_as_of_date, ter_status FROM schemes "
+                      "WHERE scheme_code = %s", (code,)).fetchone()
+    con.close()
+    return row
+
+
+def _many_schemes(codes, start, days, total):
+    return pd.concat([_ter_days(c, start, days, total) for c in codes])
+
+
+class TestTerWriteGuard:
+    """A TER write is measured before it changes anything. An authoritative write deletes the
+    stored days its batch does not repeat, so a batch that arrived short (a cut-off download,
+    a misread file) would erase good history; one that rewrites most of what is stored is far
+    likelier misread than restated. These pin what the guard lets through."""
+
+    def test_a_complete_refetch_replaces_and_reports_nothing_removed(self, db_con):
+        db.upsert_ter_history(_ter_days(111, datetime.date(2026, 4, 1), 30, 0.50))
+        report = db.write_ter_history(_ter_days(111, datetime.date(2026, 4, 1), 30, 0.50),
+                                      authoritative=True, label="test")
+        assert report["applied_mode"] == "authoritative"
+        assert report["removed_days"] == 0 and report["changed_days"] == 0
+        assert report["stored_days"] == 30 and report["incoming_days"] == 30
+
+    def test_a_batch_with_a_hole_is_merged_and_deletes_nothing(self, db_con):
+        """The failure the guard exists for: a download that lost a stretch of one scheme's
+        days. Replaced, those days would be gone; merged, they survive untouched."""
+        db.upsert_ter_history(_ter_days(111, datetime.date(2026, 4, 1), 30, 0.50))
+        before = _all_ter_rows()
+        holed = pd.concat([_ter_days(111, datetime.date(2026, 4, 1), 10, 0.50),
+                           _ter_days(111, datetime.date(2026, 4, 21), 10, 0.50)])
+        report = db.write_ter_history(holed, authoritative=True, label="test")
+        assert report["applied_mode"] == "merge" and report["removed_days"] == 0
+        assert report["unrepeated_days"] == 10
+        assert "merged instead of replaced" in report["reason"]
+        assert _all_ter_rows() == before
+
+    def test_a_couple_of_withdrawn_days_may_still_be_removed(self, db_con):
+        """Within the limits a genuine withdrawal still goes through: 2 days of one scheme,
+        a sliver of a month across many schemes."""
+        codes = list(range(1000, 1400))
+        db.upsert_ter_history(_many_schemes(codes, datetime.date(2026, 4, 1), 30, 0.50))
+        batch = _many_schemes(codes, datetime.date(2026, 4, 1), 30, 0.50)
+        batch = batch[~((batch.scheme_code == 1000) & batch.ter_date.isin(
+            [datetime.date(2026, 4, 10), datetime.date(2026, 4, 11)]))]
+        report = db.write_ter_history(batch, authoritative=True, label="test")
+        assert report["applied_mode"] == "authoritative" and report["removed_days"] == 2
+
+    def test_too_many_removals_across_schemes_downgrade_to_merge(self, db_con):
+        """No scheme past the per-scheme limit, but too many in all: 1 day each from 100 of
+        400 schemes is 100 of 12,000 stored days, past the 0.5% limit (60)."""
+        codes = list(range(1000, 1400))
+        db.upsert_ter_history(_many_schemes(codes, datetime.date(2026, 4, 1), 30, 0.50))
+        batch = _many_schemes(codes, datetime.date(2026, 4, 1), 30, 0.50)
+        batch = batch[~((batch.scheme_code < 1100) & (batch.ter_date == datetime.date(2026, 4, 15)))]
+        report = db.write_ter_history(batch, authoritative=True, label="test")
+        assert report["applied_mode"] == "merge" and report["removed_days"] == 0
+        assert report["unrepeated_days"] == 100
+
+    def test_a_mass_rewrite_is_refused_and_writes_nothing(self, db_con):
+        """Every figure of every stored day different: the signature of a shifted column, not
+        of AMFI restating a month."""
+        codes = list(range(1000, 1010))
+        db.upsert_ter_history(_many_schemes(codes, datetime.date(2026, 4, 1), 30, 0.50))
+        before = _all_ter_rows()
+        with pytest.raises(db.TerWriteRefused) as refused:
+            db.write_ter_history(_many_schemes(codes, datetime.date(2026, 4, 1), 30, 0.90),
+                                 label="test")
+        assert refused.value.report["changed_days"] == 300
+        assert _all_ter_rows() == before
+        log = db.list_ter_writes(1)[0]
+        assert log["applied_mode"] == "refused" and log["changed_days"] == 300
+
+    def test_a_handful_of_restated_days_is_accepted(self, db_con):
+        db.upsert_ter_history(_ter_days(111, datetime.date(2026, 4, 1), 30, 0.50))
+        restated = pd.concat([_ter_days(111, datetime.date(2026, 4, 1), 20, 0.50),
+                              _ter_days(111, datetime.date(2026, 4, 21), 10, 0.55)])
+        report = db.write_ter_history(restated, label="test")
+        assert report["applied_mode"] == "merge" and report["changed_days"] == 10
+        assert _runs(111)[-1] == (datetime.date(2026, 4, 21), datetime.date(2026, 4, 30), 0.55)
+
+    def test_new_days_are_never_counted_against_the_batch(self, db_con):
+        """A new month, or a new day of the current one, is added, not changed: the first sync
+        of a month must not look like a rewrite."""
+        db.upsert_ter_history(_many_schemes(range(1000, 1010), datetime.date(2026, 4, 1), 30, 0.50))
+        report = db.write_ter_history(_many_schemes(range(1000, 1010), datetime.date(2026, 5, 1), 31, 0.90),
+                                      authoritative=True, label="test")
+        assert report["applied_mode"] == "authoritative"
+        assert report["added_days"] == 310 and report["changed_days"] == 0
+
+
+class TestTerWriteUndo:
+    """Every write is journaled, so the last one can be put back exactly -- the history and the
+    current TER the schemes table shows."""
+
+    def test_undo_restores_the_history_row_for_row(self, db_con):
+        db.upsert_ter_history(_ter_days(111, datetime.date(2026, 4, 1), 30, 0.50))
+        before = _all_ter_rows()
+        db.upsert_ter_history(pd.concat([_ter_days(111, datetime.date(2026, 4, 10), 5, 0.60),
+                                         _ter_days(111, datetime.date(2026, 5, 1), 10, 0.60)]))
+        assert _all_ter_rows() != before
+        result = db.undo_last_ter_write()
+        assert result["undone"] is not None
+        assert _all_ter_rows() == before
+
+    def test_undo_restores_an_authoritative_removal(self, db_con):
+        db.upsert_ter_history(_ter_days(111, datetime.date(2026, 4, 1), 30, 0.50))
+        before = _all_ter_rows()
+        db.upsert_ter_history(_ter_days(111, datetime.date(2026, 4, 1), 5, 0.50),
+                              authoritative=True, enforce_limits=False)
+        db.undo_last_ter_write()
+        assert _all_ter_rows() == before
+
+    def test_undo_restores_current_ter(self, db_con):
+        con = connection.get_connection()
+        con.execute("UPDATE schemes SET expense_ratio = 1.1, ter_as_of_date = %s, ter_status = 'official' "
+                    "WHERE scheme_code = 111", (datetime.date(2026, 4, 30),))
+        con.close()
+        before = _current_ter(111)
+        report = db.write_ter_history(_ter_days(111, datetime.date(2026, 5, 1), 5, 0.75), label="test")
+        db.apply_latest_official_ter(pd.DataFrame([_ter_record(111, datetime.date(2026, 5, 5), 0.75)]),
+                                     write_id=report["write_id"])
+        assert float(_current_ter(111)[0]) == pytest.approx(0.75)
+        db.undo_last_ter_write()
+        assert _current_ter(111) == before
+
+    def test_undo_walks_back_one_write_at_a_time(self, db_con):
+        db.upsert_ter_history(_ter_days(111, datetime.date(2026, 4, 1), 30, 0.50))
+        first = _all_ter_rows()
+        db.upsert_ter_history(_ter_days(111, datetime.date(2026, 4, 1), 30, 0.50))
+        db.upsert_ter_history(_ter_days(111, datetime.date(2026, 4, 15), 3, 0.70))
+        db.undo_last_ter_write()
+        assert _all_ter_rows() == first
+        db.undo_last_ter_write()
+        assert _all_ter_rows() == first, "the second write changed nothing, so undoing it changes nothing"
+        db.undo_last_ter_write()
+        assert _all_ter_rows() == []
+        assert db.undo_last_ter_write()["undone"] is None
+
+    def test_a_refused_write_is_not_something_to_undo(self, db_con):
+        db.upsert_ter_history(_many_schemes(range(1000, 1010), datetime.date(2026, 4, 1), 30, 0.50))
+        with pytest.raises(db.TerWriteRefused):
+            db.upsert_ter_history(_many_schemes(range(1000, 1010), datetime.date(2026, 4, 1), 30, 0.90))
+        db.undo_last_ter_write()
+        assert _all_ter_rows() == [], "the undo reached the first write, past the refused one"
+
+    def test_undo_refuses_when_the_rows_have_changed_since(self, db_con):
+        db.upsert_ter_history(_ter_days(111, datetime.date(2026, 4, 1), 30, 0.50))
+        con = connection.get_connection()
+        con.execute("UPDATE ter_history SET total_ter_pct = 9.99 WHERE scheme_code = 111")
+        con.close()
+        tampered = _all_ter_rows()
+        result = db.undo_last_ter_write()
+        assert result["undone"] is None and "changed since" in result["reason"]
+        assert _all_ter_rows() == tampered
+
+    def test_old_journals_are_pruned_and_say_so(self, db_con, monkeypatch):
+        monkeypatch.setattr(db, "TER_JOURNAL_KEEP_WRITES", 2)
+        for i in range(4):
+            db.upsert_ter_history(_ter_days(111, datetime.date(2026, 4, 1 + i), 1, 0.50))
+        kept = [w["journal_kept"] for w in db.list_ter_writes(4)]
+        assert kept == [True, True, False, False]
+        db.undo_last_ter_write()
+        db.undo_last_ter_write()
+        result = db.undo_last_ter_write()
+        assert result["undone"] is None and "fetch the affected months again" in result["reason"]
 
 
 def _ter_record(code, when, total):
@@ -1249,20 +1530,25 @@ def test_rotation_tells_a_fading_leader_from_a_late_riser(db_con):
     # The Regular plan of one early riser: the same fund, which must not count twice.
     _seed_path(9201, "Early Riser 0", "Equity Scheme - Mid Cap Fund", lambda i: 99 * 1.10 ** (min(i, turn) / turn), plan="Regular")
     db.refresh_summary_table()
+    asset_class_index.rebuild()
     cache.clear_all_caches()
 
     rot = db.get_category_rotation(start_date=DATES[0], end_date=GLOBAL_MAX)
     cats = {c["category"]: c for c in rot["categories"]}
-    assert rot["recent_days"] == 24 and rot["unit"] == "week"
+    assert rot["recent_days"] == 24 and rot["unit"] == "month"
     mid, flexi = cats["Mid Cap Fund"], cats["Flexi Cap Fund"]
     assert mid["funds"] == 5, "a fund's Direct and Regular plans are one fund"
     assert mid["median_return"] == pytest.approx(10.0, abs=1e-3) and mid["recent_median_return"] == pytest.approx(0.0, abs=1e-3)
     assert mid["strength_pp"] > 0 > mid["momentum_pp"] and mid["quadrant"] == "Weakening"
     assert flexi["strength_pp"] < 0 < flexi["momentum_pp"] and flexi["quadrant"] == "Improving"
-    # Period by period: Mid Cap's gains are all in the early weeks, none in the last.
-    assert len(mid["heat"]) == len(rot["periods"]) >= 10
-    assert mid["heat"][1] > 0 and mid["heat"][-1] == pytest.approx(0.0, abs=1e-6)
-    assert flexi["heat"][1] == pytest.approx(0.0, abs=1e-6) and flexi["heat"][-1] > 0
+    # Period by period, against their asset class: Mid Cap led in February and fell behind in
+    # March, which it spent flat while Flexi Cap rose -- the rotation itself. January has no
+    # figure: the funds start on 1 January, so its basket is empty (a fund counts from its first
+    # month-start), and March runs only to the 15th.
+    assert rot["periods"] == ["2025-01-01", "2025-02-01", "2025-03-01"] and rot["partial_last"] is True
+    assert mid["heat"][0] is None and flexi["heat"][0] is None
+    assert mid["heat"][1] > flexi["heat"][1], "February: Mid Cap ahead"
+    assert mid["heat"][2] < flexi["heat"][2], "March: Flexi Cap ahead"
 
     only_equity = db.get_category_rotation(start_date=DATES[0], end_date=GLOBAL_MAX, broad_cat="Equity")
     assert only_equity["market_median"] == rot["market_median"], "filtering lists fewer categories, never moves the market"
@@ -1293,15 +1579,16 @@ def test_a_zero_nav_inside_the_window_does_not_drag_its_class_down(db_con):
     """The base NAV skipped zeros, the daily average did not: one zero NAV pulled the whole
     class's line down by a fund's worth for that day."""
     con = connection.get_connection()
-    con.execute("UPDATE nav_history SET nav = 0 WHERE scheme_code = 111 AND nav_date = '2025-01-10'")
+    con.execute("UPDATE nav_history SET nav = 0 WHERE scheme_code = 111 AND nav_date = '2025-02-10'")
     con.close()
+    asset_class_index.rebuild()
     cache.clear_all_caches()
-    df = db.get_macro_asset_class_trend(datetime.date(2025, 1, 1), datetime.date(2025, 1, 20))
-    eq = df[df["Asset Class"] == "Equity"]
-    that_day = eq[pd.to_datetime(eq["nav_date"]) == pd.Timestamp("2025-01-10")]
-    # Either left out as a thin day (only one of the two equity funds priced it), or averaged
-    # over the fund that did price -- never pulled to ~half by a zero.
-    assert that_day.empty or float(that_day["Indexed Performance"].iloc[0]) > 100
+    # February's equity basket is fund 111 alone (333 stopped in January): 130 on 31 Jan, +1 a day.
+    df = db.get_macro_asset_class_trend(datetime.date(2025, 2, 1), datetime.date(2025, 2, 20))
+    eq = df[df["Asset Class"] == "Equity"].sort_values("nav_date")
+    line = eq["Indexed Performance"].tolist()
+    assert line == sorted(line), "no dip: the zero is skipped, the fund counted at its last NAV"
+    assert line[-1] == pytest.approx(150.0 / 131.0 * 100.0, abs=0.01), "20 Feb against 1 Feb"
 
 
 def test_a_database_failure_is_raised_not_cached_as_no_data(db_con, monkeypatch):
@@ -1312,15 +1599,16 @@ def test_a_database_failure_is_raised_not_cached_as_no_data(db_con, monkeypatch)
     def boom(*_args, **_kwargs):
         raise psycopg.OperationalError("connection lost")
 
+    asset_class_index.rebuild()
     monkeypatch.setattr(db, "_fetchdf", boom)
     cache.clear_all_caches()
-    for call in (lambda: db.get_macro_asset_class_trend(datetime.date(2025, 1, 1), datetime.date(2025, 1, 20)),
+    for call in (lambda: db.get_macro_asset_class_trend(datetime.date(2025, 2, 1), datetime.date(2025, 2, 20)),
                  db._fund_aum, db.get_official_returns_by_scheme):
         with pytest.raises(psycopg.OperationalError):
             call()
     monkeypatch.undo()
     # Nothing was cached: the next call, with the database back, answers.
-    assert not db.get_macro_asset_class_trend(datetime.date(2025, 1, 1), datetime.date(2025, 1, 20)).empty
+    assert not db.get_macro_asset_class_trend(datetime.date(2025, 2, 1), datetime.date(2025, 2, 20)).empty
 
 
 def test_a_funds_twin_plans_share_one_key_and_different_funds_do_not():
@@ -1342,3 +1630,40 @@ def test_the_recent_stretch_is_never_the_whole_window(days, recent):
     minimum made "recent" the whole window, so momentum was strength by construction."""
     end = datetime.date(2025, 3, 15)
     assert db.recent_days_for(end - datetime.timedelta(days=days), end) == recent
+
+
+class TestRemovingTerDays:
+    """A deliberate repair: days AMFI does not publish, stored by an old version, which no
+    sync can remove while TER writes only merge."""
+
+    def test_removing_days_splits_the_run_around_them(self, db_con):
+        db.upsert_ter_history(_ter_days(111, datetime.date(2026, 8, 1), 10, 0.50))
+        result = db.remove_ter_days([(111, datetime.date(2026, 8, 4)), (111, datetime.date(2026, 8, 5))],
+                                    label="test", reason="not published")
+        assert result["removed_days"] == 2
+        assert _runs(111) == [(datetime.date(2026, 8, 1), datetime.date(2026, 8, 3), 0.50),
+                              (datetime.date(2026, 8, 6), datetime.date(2026, 8, 10), 0.50)]
+        log = db.list_ter_writes(1)[0]
+        assert log["applied_mode"] == "remove" and log["removed_days"] == 2 and log["reason"] == "not published"
+
+    def test_a_removal_can_be_undone_exactly(self, db_con):
+        db.upsert_ter_history(_ter_days(111, datetime.date(2026, 8, 1), 10, 0.50))
+        db.upsert_ter_history(_ter_days(222, datetime.date(2026, 8, 1), 10, 0.20))
+        before = _all_ter_rows()
+        db.remove_ter_days([(111, datetime.date(2026, 8, 1)), (222, datetime.date(2026, 8, 10))], label="t", reason="r")
+        assert _all_ter_rows() != before
+        db.undo_last_ter_write()
+        assert _all_ter_rows() == before
+
+    def test_days_not_stored_and_other_schemes_are_left_alone(self, db_con):
+        db.upsert_ter_history(_ter_days(111, datetime.date(2026, 8, 1), 10, 0.50))
+        db.upsert_ter_history(_ter_days(222, datetime.date(2026, 8, 1), 10, 0.20))
+        result = db.remove_ter_days([(111, datetime.date(2026, 9, 1))], label="t", reason="r")
+        assert result["removed_days"] == 0
+        assert _runs(111) == [(datetime.date(2026, 8, 1), datetime.date(2026, 8, 10), 0.50)]
+        assert _runs(222) == [(datetime.date(2026, 8, 1), datetime.date(2026, 8, 10), 0.20)]
+
+    def test_an_implausibly_long_list_is_refused(self, db_con, monkeypatch):
+        monkeypatch.setattr(db, "TER_REMOVE_MAX_DAYS", 3)
+        with pytest.raises(ValueError, match="refusing"):
+            db.remove_ter_days([(111, datetime.date(2026, 8, d)) for d in range(1, 5)], label="t", reason="r")

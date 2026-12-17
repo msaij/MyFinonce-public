@@ -312,48 +312,7 @@ class _FakeResponse:
         return False
 
 
-def _serve(monkeypatch, bodies_by_tp):
-    import re
-    import urllib.request
-
-    requested = []
-
-    def urlopen(req, context=None, timeout=None):
-        tp = re.search(r"[?&]tp=(\d+)", req.full_url)
-        requested.append(int(tp.group(1)) if tp else None)
-        return _FakeResponse(bodies_by_tp.get(requested[-1], "<html>form page</html>"))
-
-    monkeypatch.setattr(urllib.request, "urlopen", urlopen)
-    return requested
-
-
 _REPORT_HEAD = "Scheme Code;NAV Name;Plan;Option;ISIN Div Payout/ISIN Growth;ISIN Div Reinvestment;Net Asset Value;Date\n"
-
-
-def test_the_bulk_history_report_is_fetched_per_scheme_type_and_joined(monkeypatch):
-    """The all-AMC report without `tp` now returns the portal's HTML form (seen live
-    2026-09-23/25). Each type's part has its own header, which the parser re-reads."""
-    requested = _serve(monkeypatch, {
-        1: _REPORT_HEAD + "Open Ended Schemes ( Equity Scheme - Large Cap Fund )\nA Mutual Fund\n"
-                          "111111;Fund A;Direct;Growth;INF1;-;10.5;24-Sep-2026\n",
-        2: _REPORT_HEAD + "Close Ended Schemes ( Income )\nB Mutual Fund\n"
-                          "222222;Fund B;Regular;IDCW;INF2;-;11.5;24-Sep-2026\n",
-        3: _REPORT_HEAD + "Interval Fund Schemes ( Income )\nC Mutual Fund\n"
-                          "333333;Fund C;Direct;Growth;INF3;-;12.5;24-Sep-2026\n",
-    })
-    text = AmfiClient().download_bulk_historical_report(datetime.date(2026, 9, 20), datetime.date(2026, 9, 24))
-
-    assert requested == [1, 2, 3]
-    assert set(_by_code(text)) == {111111, 222222, 333333}
-
-
-def test_one_failed_scheme_type_fails_the_whole_bulk_download(monkeypatch):
-    """Returning the other types' rows would let the backfill checkpoint a chunk as done
-    with every close-ended scheme missing from it."""
-    _serve(monkeypatch, {1: _REPORT_HEAD + "111111;Fund A;Direct;Growth;INF1;-;10.5;24-Sep-2026\n",
-                         3: _REPORT_HEAD})
-    assert AmfiClient().download_bulk_historical_report(
-        datetime.date(2026, 9, 20), datetime.date(2026, 9, 24)) is None
 
 
 _ROW_A = "111111;Fund A;Direct;Growth;INF1;-;10.5;24-Sep-2026\n"
@@ -451,3 +410,65 @@ def test_a_segregated_portfolio_keeps_its_zero_nav():
 def test_an_ordinary_scheme_is_unaffected_by_the_placeholder_rule():
     navs = {nav["scheme_code"]: nav["nav"] for _, nav in _parse(PLACEHOLDER_ROWS)}
     assert navs[170002] == 1043.21
+
+
+def test_a_days_history_is_one_request_for_every_scheme_type(monkeypatch):
+    """No `tp`: every scheme type in one report, checked on 2026-11-23 to equal the three
+    types' reports together. The same day at both ends: the smallest report AMFI serves."""
+    import urllib.request
+
+    urls = []
+
+    def urlopen(req, context=None, timeout=None):
+        urls.append(req.full_url)
+        return _FakeResponse(_REPORT_HEAD + "Open Ended Schemes ( Equity Scheme - Large Cap Fund )\nA Mutual Fund\n" + _ROW_A
+                             + "Close Ended Schemes ( Income )\nB Mutual Fund\n"
+                             + "222222;Fund B;Regular;IDCW;INF2;-;11.5;24-Sep-2026\n")
+
+    monkeypatch.setattr(urllib.request, "urlopen", urlopen)
+    text = AmfiClient().download_history_day(datetime.date(2026, 9, 24))
+    assert urls == ["https://portal.amfiindia.com/DownloadNAVHistoryReport_Po.aspx?frmdt=24-Sep-2026&todt=24-Sep-2026"]
+    assert set(_by_code(text)) == {111111, 222222}
+
+
+def test_a_failed_request_is_none_for_the_caller_to_retry(monkeypatch):
+    """The client tries once; the NAV-history run (app/sync/nav_history.fetch_day) decides
+    on retries, with its pause and budget."""
+    import urllib.request
+
+    def urlopen(req, context=None, timeout=None):
+        raise TimeoutError("The read operation timed out")
+
+    monkeypatch.setattr(urllib.request, "urlopen", urlopen)
+    assert AmfiClient().download_history_day(datetime.date(2026, 9, 24)) is None
+
+
+def test_amfis_no_data_page_is_an_empty_report_not_a_refusal(monkeypatch):
+    """A day with nothing to report (a market holiday) gets a small page saying so,
+    unlike the bare form AMFI serves when it refuses a report (seen 2026-11-22)."""
+    from app import amfi_client
+
+    no_data = "<html><body><form>View/Download NAV History</form> No data found on the basis of selected parameters for this report</body></html>"
+    _serve_one(monkeypatch, _FakeResponse(no_data))
+    body = AmfiClient().download_history_day(datetime.date(2006, 4, 1))
+    assert body == amfi_client.EMPTY_HISTORY_REPORT
+    assert _by_code(body) == {}
+
+    _serve_one(monkeypatch, _FakeResponse("<html><body><form>View/Download NAV History</form></body></html>"))
+    assert AmfiClient().download_history_day(datetime.date(2018, 1, 1)) is None
+
+
+def test_amfis_answer_is_classified_report_first_then_no_data_then_refusal():
+    """Each check applies to what it is for: the cut-off check to reports only. Until
+    2026-11-23 it ran on every body, so an unframed "No data found" page without a closing
+    newline read as a cut-off report and was dismissed before it was recognised."""
+    from app import amfi_client
+    from app.amfi_client import classify_history_body
+
+    report = _REPORT_HEAD + _ROW_A
+    assert classify_history_body(report, framed=False, what="t") == report
+    assert classify_history_body(report + "222222;Fund B;Reg", framed=False, what="t") is None  # cut mid-row
+    assert classify_history_body(report + "222222;Fund B;Reg", framed=True, what="t") is not None  # framing vouches
+    no_data = "<html>View/Download NAV History No data found on the basis of selected parameters for this report</html>"
+    assert classify_history_body(no_data, framed=False, what="t") == amfi_client.EMPTY_HISTORY_REPORT
+    assert classify_history_body("<html><form>View/Download NAV History</form></html>", framed=True, what="t") is None

@@ -15,7 +15,7 @@ const W = 64;
 const H = 26;
 const PAD = 3;
 
-/** IBJA's benchmark Gold 999 or Silver 999 rate for the Calculator page header, beside the
+/** IBJA's benchmark Gold 999 or Silver 999 rate for the Tools page header, beside the
  *  USD -> INR tile: the latest rate, its change from the previous close, and the last 30
  *  closes. IBJA publishes twice on trading days, so this is a dated AM or PM rate, never a
  *  live one. Both tiles share one query, so one request serves the pair. */

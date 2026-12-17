@@ -31,23 +31,27 @@ Conventions, all stated in the UI's tooltips:
 """
 
 import datetime
+import logging
 from typing import Any, Dict, List, Optional, Sequence
 
 import numpy as np
 import pandas as pd
 
 from app import quant_analytics as qa
-from app.classification import classify, is_idcw, peer_group, sebi_category
-from app.core.cache import cached
+from app.classification import classify, is_idcw, peer_group, sebi_category, shares_peer_groups_across_categories
+from app.core.cache import MARKET_DATA_TTL_SECONDS, NoCache, cached
 from app.db.connection import fetchdf, get_connection
-from app.db.queries import format_scheme_display_name
+from app.db.queries import WINDOW_ANCHOR_MAX_GAP_DAYS, format_scheme_display_name
 
-#: The page's own ceiling (see MAX_SCHEMES in frontend/app/compare/page.tsx).
+logger = logging.getLogger(__name__)
+
+#: The page's own ceiling (see MAX_SCHEMES in frontend/components/overview/CompareSimulateTab.tsx).
 MAX_FUNDS = 8
 #: A window that starts on a day with no NAV is valued at the last NAV before it -- but
 #: only across an ordinary closure (a long weekend, Diwali). A bigger gap means the fund
 #: was not publishing, and its period starts at its first NAV inside the window instead.
-ANCHOR_MAX_GAP_DAYS = 10
+#: The Overview anchors its windows by the same value.
+ANCHOR_MAX_GAP_DAYS = WINDOW_ANCHOR_MAX_GAP_DAYS
 #: A fund whose last NAV is this far behind the freshest selected fund has stopped
 #: publishing (merged, wound up, suspended). Same 30-day rule as summary_table.is_active.
 STALE_AFTER_DAYS = 30
@@ -384,11 +388,23 @@ def _load_meta(codes: Sequence[int]) -> pd.DataFrame:
 
 def _load_navs(codes: Sequence[int]) -> Dict[int, pd.Series]:
     """Full history, not just the window: the value held on a holiday start date, the
-    annualisation base and the 1-year-ago base of a rolling return all sit before it."""
+    annualisation base and the 1-year-ago base of a rolling return all sit before it.
+    Split-adjusted (nav_adjusted), so every return reads across a unit split."""
+    return _load_series(codes, "nav")
+
+
+def _load_published(codes: Sequence[int]) -> Dict[int, pd.Series]:
+    """The NAVs exactly as AMFI published them, for wherever a NAV is shown as a figure: before
+    a split the adjusted NAV is on today's unit basis, not what was published that day."""
+    return _load_series(codes, "raw_nav")
+
+
+def _load_series(codes: Sequence[int], column: str) -> Dict[int, pd.Series]:
     con = get_connection()
     try:
         df = fetchdf(con.execute(
-            "SELECT scheme_code, nav_date, nav FROM nav_history WHERE scheme_code = ANY(%s) ORDER BY scheme_code, nav_date",
+            f"SELECT scheme_code, nav_date, {column} AS nav FROM nav_adjusted WHERE scheme_code = ANY(%s) "
+            "ORDER BY scheme_code, nav_date",
             (list(codes),),
         ))
     finally:
@@ -403,7 +419,9 @@ def _load_navs(codes: Sequence[int]) -> Dict[int, pd.Series]:
     return out
 
 
-def _load_ter_history(codes: Sequence[int], hi: datetime.date) -> Dict[int, pd.DataFrame]:
+def _load_ter_history(codes: Sequence[int], hi: datetime.date) -> Optional[Dict[int, pd.DataFrame]]:
+    """None when the query failed: the comparison is then shown without TER history, and
+    not cached (see _compare_cached), so the next request asks again."""
     con = get_connection()
     try:
         df = fetchdf(con.execute(
@@ -411,16 +429,18 @@ def _load_ter_history(codes: Sequence[int], hi: datetime.date) -> Dict[int, pd.D
             "WHERE scheme_code = ANY(%s) AND ter_date <= %s ORDER BY scheme_code, ter_date",
             (list(codes), hi),
         ))
-    except Exception:
-        return {}
+    except Exception as e:
+        logger.warning("Compare: TER history could not be read, shown without it: %s", e)
+        return None
     finally:
         con.close()
     return {int(c): part for c, part in df.groupby("scheme_code")} if not df.empty else {}
 
 
-def _load_snapshot(codes: Sequence[int]) -> Dict[int, Dict[str, Any]]:
+def _load_snapshot(codes: Sequence[int]) -> Optional[Dict[int, Dict[str, Any]]]:
     """AMFI's fund-level snapshot: assets (all plans together), SEBI benchmark, riskometer,
-    and AMFI's own 1/3/5-year returns for each plan and for the benchmark."""
+    and AMFI's own 1/3/5-year returns for each plan and for the benchmark. None when the
+    query failed, as for _load_ter_history."""
     con = get_connection()
     try:
         df = fetchdf(con.execute(
@@ -435,8 +455,9 @@ def _load_snapshot(codes: Sequence[int]) -> Dict[int, Dict[str, Any]]:
             """,
             (list(codes),),
         ))
-    except Exception:
-        return {}
+    except Exception as e:
+        logger.warning("Compare: AMFI's fund snapshot could not be read, shown without it: %s", e)
+        return None
     finally:
         con.close()
     return {int(r["scheme_code"]): r for r in df.drop_duplicates("scheme_code").to_dict(orient="records")}
@@ -454,6 +475,11 @@ def _load_peers(categories: Sequence[str]) -> pd.DataFrame:
     try:
         labels = [r[0] for r in con.execute(
             "SELECT DISTINCT category FROM summary_table WHERE is_active AND category IS NOT NULL").fetchall()]
+        # Index funds, ETFs, FoFs and thematic funds share peer groups ("Tracks Nifty 50",
+        # "International: US") across their categories: load the whole family, so peer_context
+        # ranks against the same group the Leaders page does.
+        if any(shares_peer_groups_across_categories(c) for c in wanted):
+            wanted |= {sebi_category(c) for c in labels if shares_peer_groups_across_categories(sebi_category(c))}
         raw = [c for c in labels if sebi_category(c) in wanted]
         if not raw:
             return pd.DataFrame()
@@ -463,7 +489,8 @@ def _load_peers(categories: Sequence[str]) -> pd.DataFrame:
                    st.return_1y_pct, st.return_3y_pct, st.expense_ratio, st.ter_status, st.latest_date,
                    (SELECT min(n.nav_date) FROM nav_history n WHERE n.scheme_code = st.scheme_code) AS first_nav_date
             FROM summary_table st
-            WHERE st.is_active AND st.category = ANY(%s)
+            -- Unclaimed, bonus and legacy plans (app/plan_variant.py) are not peers.
+            WHERE st.is_active AND st.plan_variant IS NULL AND st.category = ANY(%s)
             """,
             (raw,),
         ))
@@ -499,7 +526,7 @@ def full_horizon_only(ret: Any, first_nav_date: Any, latest_date: Any, horizon_d
 # --- Peer, AMFI and identity blocks --------------------------------------------------------
 
 def _cagr_from_cumulative(pct: Any, years: float) -> Optional[float]:
-    """summary_table's 3Y figure is cumulative (latest NAV over the NAV ~1,095 days back);
+    """summary_table's 3Y figure is cumulative (latest NAV over the NAV 3 calendar years back);
     AMFI and every fact sheet quote 3 years annualised, so this converts before showing it."""
     v = _r4(pct)
     if v is None or v <= -100.0:
@@ -606,11 +633,18 @@ def compare_funds(codes: Sequence[int], start: Optional[datetime.date] = None,
     return _compare_cached(tuple(int(c) for c in codes), start, end, float(rf_pct))
 
 
-@cached(ttl=600)
+@cached(ttl=MARKET_DATA_TTL_SECONDS)
 def _compare_cached(codes: tuple, start: Optional[datetime.date], end: Optional[datetime.date],
                     rf_pct: float) -> Dict[str, Any]:
     meta_by_code = _meta_records(_load_meta(codes))
     navs = _load_navs(codes)
+    published = _load_published(codes)
+
+    def shown(code: int, when: Any, adjusted: float) -> Optional[float]:
+        """AMFI's published NAV for that day (the adjusted one where none was published)."""
+        p = published.get(code)
+        v = p.get(pd.Timestamp(when)) if p is not None else None
+        return _r4(v if v is not None else adjusted)
 
     if end is None:
         ends = [s.index[-1] for s in navs.values() if not s.empty]
@@ -625,6 +659,11 @@ def _compare_cached(codes: tuple, start: Optional[datetime.date], end: Optional[
 
     ter_hist = _load_ter_history(codes, end)
     snapshot = _load_snapshot(codes)
+    # A failed read leaves those figures blank. The answer is still shown but not cached:
+    # cached, one database blip hid TER, AUM and AMFI's official returns for the whole TTL.
+    partial = ter_hist is None or snapshot is None
+    ter_hist = ter_hist if ter_hist is not None else {}
+    snapshot = snapshot if snapshot is not None else {}
     peers = _load_peers(sorted({m["category"] for m in meta_by_code.values() if m.get("category")}))
 
     funds: List[Dict[str, Any]] = []
@@ -677,8 +716,8 @@ def _compare_cached(codes: tuple, start: Optional[datetime.date], end: Optional[
 
         w = windows.get(c)
         fund["own_window"] = None if w is None else {
-            "start_date": _iso(w["base_date"]), "start_nav": _r4(w["base_nav"]),
-            "end_date": _iso(w["end_date"]), "end_nav": _r4(w["end_nav"]),
+            "start_date": _iso(w["base_date"]), "start_nav": shown(c, w["base_date"], w["base_nav"]),
+            "end_date": _iso(w["end_date"]), "end_nav": shown(c, w["end_date"], w["end_nav"]),
             "return_pct": _r4(w["return_pct"]), "days": w["days"],
             "anchored_before_start": w["anchored_before_start"],
         }
@@ -694,7 +733,8 @@ def _compare_cached(codes: tuple, start: Optional[datetime.date], end: Optional[
         # The own-window series, anchor included, for the charts.
         if w is not None and series is not None:
             s = series[(series.index >= w["base_date"]) & (series.index <= w["end_date"])]
-            fund["series"] = [[_iso(t), _r4(v)] for t, v in s.items()]
+            # [date, split-adjusted NAV (for growth), AMFI's published NAV (shown on hover)]
+            fund["series"] = [[_iso(t), _r4(v), shown(c, t, v)] for t, v in s.items()]
         else:
             fund["series"] = []
 
@@ -714,8 +754,8 @@ def _compare_cached(codes: tuple, start: Optional[datetime.date], end: Optional[
             # could get a CAGR and the other none.
             days = int((c_end - c_start).days)
             fund["common"] = {
-                "start_date": _iso(base[0]), "start_nav": _r4(base[1]),
-                "end_date": _iso(stop[0]), "end_nav": _r4(stop[1]),
+                "start_date": _iso(base[0]), "start_nav": shown(c, base[0], base[1]),
+                "end_date": _iso(stop[0]), "end_nav": shown(c, stop[0], stop[1]),
                 "return_pct": _r4(total * 100.0),
                 # Annualising less than a year would state a rate the fund never earned.
                 "cagr_pct": _r4(qa.calendar_day_cagr(total, c_start, c_end) * 100.0) if days >= 365 else None,
@@ -749,7 +789,7 @@ def _compare_cached(codes: tuple, start: Optional[datetime.date], end: Optional[
             "fund_count": len(ok),
         }
 
-    return {
+    result = {
         "requested": {"start": _iso(ts_start), "end": _iso(ts_end), "days": int((ts_end - ts_start).days)},
         "common": common,
         "rf_pct": rf_pct,
@@ -758,3 +798,4 @@ def _compare_cached(codes: tuple, start: Optional[datetime.date], end: Optional[
         "limits": {"max_funds": MAX_FUNDS, "anchor_max_gap_days": ANCHOR_MAX_GAP_DAYS, "stale_after_days": STALE_AFTER_DAYS,
                    "short_sample_returns": SHORT_SAMPLE_RETURNS, "rolling_days": ROLLING_DAYS},
     }
+    return NoCache(result) if partial else result

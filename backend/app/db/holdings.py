@@ -13,6 +13,7 @@ serialized by services/holdings_service's own lock instead.
 from __future__ import annotations
 
 import datetime
+import json
 import logging
 from collections import defaultdict
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
@@ -162,7 +163,7 @@ def nav_on_or_before(scheme_code: int, on: datetime.date) -> Optional[Tuple[date
     UI can say so rather than silently shifting the trade."""
     with get_connection() as con:
         row = con.execute(
-            "SELECT nav_date, nav FROM nav_history WHERE scheme_code = %s AND nav_date <= %s "
+            "SELECT nav_date, nav FROM nav_adjusted WHERE scheme_code = %s AND nav_date <= %s "
             "ORDER BY nav_date DESC LIMIT 1",
             (scheme_code, on),
         ).fetchone()
@@ -198,7 +199,7 @@ def navs_on_dates(pairs: Iterable[Tuple[int, datetime.date]]) -> Dict[Tuple[int,
             SELECT q.code, q.d, n.nav
             FROM unnest(%s::bigint[], %s::date[]) AS q(code, d)
             CROSS JOIN LATERAL (
-                SELECT nav FROM nav_history
+                SELECT nav FROM nav_adjusted
                 WHERE scheme_code = q.code AND nav_date <= q.d
                 ORDER BY nav_date DESC LIMIT 1
             ) n
@@ -220,7 +221,7 @@ def navs_on_or_before(on: Dict[int, datetime.date]) -> Dict[int, Tuple[datetime.
             SELECT q.code, n.nav_date, n.nav
             FROM unnest(%s::bigint[], %s::date[]) AS q(code, d)
             CROSS JOIN LATERAL (
-                SELECT nav_date, nav FROM nav_history
+                SELECT nav_date, nav FROM nav_adjusted
                 WHERE scheme_code = q.code AND nav_date <= q.d
                 ORDER BY nav_date DESC LIMIT 1
             ) n
@@ -243,11 +244,11 @@ def nav_windows(windows: Dict[int, Tuple[datetime.date, datetime.date]]) -> Dict
             SELECT q.code, n.nav_date, n.nav
             FROM unnest(%s::bigint[], %s::date[], %s::date[]) AS q(code, lo, hi)
             CROSS JOIN LATERAL (
-                (SELECT nav_date, nav FROM nav_history
+                (SELECT nav_date, nav FROM nav_adjusted
                  WHERE scheme_code = q.code AND nav_date < q.lo
                  ORDER BY nav_date DESC LIMIT 1)
                 UNION ALL
-                (SELECT nav_date, nav FROM nav_history
+                (SELECT nav_date, nav FROM nav_adjusted
                  WHERE scheme_code = q.code AND nav_date BETWEEN q.lo AND q.hi)
             ) n
             ORDER BY q.code, n.nav_date
@@ -257,6 +258,53 @@ def nav_windows(windows: Dict[int, Tuple[datetime.date, datetime.date]]) -> Dict
     out: Dict[int, List[Tuple[datetime.date, float]]] = defaultdict(list)
     for code, day, nav in rows:
         out[int(code)].append((day, float(nav)))
+    return dict(out)
+
+
+def market_days(start: datetime.date, end: datetime.date) -> List[datetime.date]:
+    """The dates in [start, end] the market priced: those carrying at least half the NAVs of
+    the busiest recent day (db/freshness.py's rule). Weekends and exchange holidays carry
+    only the hundred-odd liquid funds that publish every day, so they drop out without a
+    holiday calendar."""
+    from app.db.freshness import MARKET_DATE_LOOKBACK_DAYS, MARKET_DATE_MIN_SHARE
+
+    with get_connection() as con:
+        rows = con.execute(
+            """
+            WITH c AS (
+                SELECT nav_date, count(*) AS n FROM nav_history
+                WHERE nav_date BETWEEN %s::date - %s AND %s GROUP BY nav_date
+            )
+            SELECT nav_date FROM c
+            WHERE nav_date BETWEEN %s AND %s AND n >= %s * (SELECT max(n) FROM c)
+            ORDER BY nav_date
+            """,
+            (start, MARKET_DATE_LOOKBACK_DAYS, end, start, end, MARKET_DATE_MIN_SHARE),
+        ).fetchall()
+    return [r[0] for r in rows]
+
+
+def last_navs_on_or_before(codes: Sequence[int], day: datetime.date, n: int) -> Dict[int, List[Tuple[datetime.date, float]]]:
+    """Each scheme's last `n` NAVs dated on or before `day`, newest first."""
+    if not codes:
+        return {}
+    with get_connection() as con:
+        rows = con.execute(
+            """
+            SELECT q.code, x.nav_date, x.nav
+            FROM unnest(%s::bigint[]) AS q(code)
+            CROSS JOIN LATERAL (
+                SELECT nav_date, nav FROM nav_adjusted
+                WHERE scheme_code = q.code AND nav_date <= %s AND nav > 0
+                ORDER BY nav_date DESC LIMIT %s
+            ) x
+            ORDER BY q.code, x.nav_date DESC
+            """,
+            ([int(c) for c in codes], day, n),
+        ).fetchall()
+    out: Dict[int, List[Tuple[datetime.date, float]]] = defaultdict(list)
+    for code, d, v in rows:
+        out[int(code)].append((d, float(v)))
     return dict(out)
 
 
@@ -302,7 +350,8 @@ def category_reached_dates(codes: Sequence[int]) -> Dict[int, datetime.date]:
                 JOIN (
                     SELECT category, percentile_disc(0.5) WITHIN GROUP (ORDER BY latest_date DESC) AS reached
                     FROM summary_table
-                    WHERE is_active AND category IN (SELECT category FROM summary_table WHERE scheme_code = ANY(%s))
+                    WHERE is_active AND plan_variant IS NULL
+                      AND category IN (SELECT category FROM summary_table WHERE scheme_code = ANY(%s))
                     GROUP BY category
                 ) c ON c.category = h.category
                 WHERE h.scheme_code = ANY(%s)
@@ -369,7 +418,7 @@ def scheme_meta(codes: Sequence[int]) -> Dict[int, Dict[str, Any]]:
                        TRUE AS meta_fallback
                 FROM schemes s
                 LEFT JOIN LATERAL (
-                    SELECT nav_date, nav FROM nav_history
+                    SELECT nav_date, nav FROM nav_adjusted
                     WHERE scheme_code = s.scheme_code ORDER BY nav_date DESC LIMIT 1
                 ) l ON TRUE
                 WHERE s.scheme_code = ANY(%s)
@@ -490,7 +539,7 @@ def nav_on_or_after(scheme_code: int, on: datetime.date) -> Optional[Tuple[datet
     """A SIP debit that falls on a holiday is processed on the next business day."""
     with get_connection() as con:
         row = con.execute(
-            "SELECT nav_date, nav FROM nav_history WHERE scheme_code = %s AND nav_date >= %s ORDER BY nav_date LIMIT 1",
+            "SELECT nav_date, nav FROM nav_adjusted WHERE scheme_code = %s AND nav_date >= %s ORDER BY nav_date LIMIT 1",
             (scheme_code, on),
         ).fetchone()
     return (row[0], float(row[1])) if row else None
@@ -546,7 +595,16 @@ def save_goal(goal_id: Optional[int], fields: Dict[str, Any], portfolio_ids: Opt
 def delete_goal(goal_id: int) -> bool:
     """Goals are planning config, not ledger data; goal_portfolios cascade."""
     with get_connection() as con:
-        return con.execute("DELETE FROM goals WHERE id = %s", (goal_id,)).rowcount > 0
+        con.begin()
+        try:
+            deleted = con.execute("DELETE FROM goals WHERE id = %s", (goal_id,)).rowcount > 0
+            if deleted:
+                _stamp_delete(con)
+            con.commit()
+        except Exception:
+            con.rollback()
+            raise
+        return deleted
 
 
 # --- Alerts --------------------------------------------------------------------------
@@ -567,7 +625,16 @@ def delete_alert_rule(rule_id: int) -> bool:
     """Rules (and their fired alerts) are configuration, not ledger data, so they
     genuinely delete -- unlike portfolios and transactions."""
     with get_connection() as con:
-        return con.execute("DELETE FROM holding_alert_rules WHERE id = %s", (rule_id,)).rowcount > 0
+        con.begin()
+        try:
+            deleted = con.execute("DELETE FROM holding_alert_rules WHERE id = %s", (rule_id,)).rowcount > 0
+            if deleted:
+                _stamp_delete(con)
+            con.commit()
+        except Exception:
+            con.rollback()
+            raise
+        return deleted
 
 
 def fire_alert(rule_id: int, dedupe_key: str, severity: str, message: str) -> bool:
@@ -614,7 +681,8 @@ def category_ter_spread(groups: Sequence[Tuple[str, str]]) -> Dict[Tuple[str, st
             FROM summary_table s
             JOIN unnest(%s::text[], %s::text[]) AS g(category, plan_type)
               ON g.category = s.category AND g.plan_type = s.plan_type
-            WHERE s.is_active AND s.ter_status = 'official' AND s.expense_ratio IS NOT NULL
+            WHERE s.is_active AND s.plan_variant IS NULL
+              AND s.ter_status = 'official' AND s.expense_ratio IS NOT NULL
             GROUP BY s.category, s.plan_type
             """,
             ([c for c, _ in groups], [p for _, p in groups]),
@@ -654,7 +722,7 @@ def _peer_percentiles(column: str) -> pd.DataFrame:
     with get_connection() as con:
         pool = fetchdf(con.execute(
             f"""SELECT scheme_code, scheme_name, category, broad_category, plan_type, {column} AS r
-                FROM summary_table WHERE is_active AND {column} IS NOT NULL"""))
+                FROM summary_table WHERE is_active AND plan_variant IS NULL AND {column} IS NOT NULL"""))
     if pool.empty:
         return pool
     pool["scheme_code"] = pool["scheme_code"].astype(int)
@@ -700,32 +768,55 @@ def dump_all() -> Dict[str, List[Dict[str, Any]]]:
     return out
 
 
-_LAST_BACKUP_KEY = "holdings_last_backup_at"
+#: The automatic backup's record (services/holdings_autobackup.py), as JSON: when and to which
+#: file it last copied the ledger, and the last error if the latest attempt failed.
+_AUTO_BACKUP_KEY = "holdings_auto_backup"
+#: When a goal or an alert rule was last deleted. They delete for real, so no row is left
+#: whose timestamp backup_status() could see; this stands in for them.
+_LAST_DELETE_KEY = "holdings_last_delete_at"
 
 
-def record_backup(at: datetime.datetime) -> None:
+def _stamp_delete(con) -> None:
+    con.execute("INSERT INTO sync_meta (key, value) VALUES (%s, %s) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+                (_LAST_DELETE_KEY, datetime.datetime.now(datetime.timezone.utc).isoformat()))
+
+
+def auto_backup_state() -> Dict[str, Any]:
+    with get_connection() as con:
+        row = con.execute("SELECT value FROM sync_meta WHERE key = %s", (_AUTO_BACKUP_KEY,)).fetchone()
+    try:
+        return json.loads(row[0]) if row and row[0] else {}
+    except ValueError:
+        return {}
+
+
+def save_auto_backup_state(state: Dict[str, Any]) -> None:
     with get_connection() as con:
         con.execute("INSERT INTO sync_meta (key, value) VALUES (%s, %s) "
-                    "ON CONFLICT (key) DO UPDATE SET value = excluded.value", (_LAST_BACKUP_KEY, at.isoformat()))
+                    "ON CONFLICT (key) DO UPDATE SET value = excluded.value", (_AUTO_BACKUP_KEY, json.dumps(state)))
 
 
-def backup_status() -> Dict[str, Any]:
-    """When a backup was last downloaded, and when the owner's data last changed."""
+def last_ledger_change() -> Optional[datetime.datetime]:
+    """When the owner's data last changed. Targets and deletions count: a target edit, or a
+    deleted goal or rule, changes what a backup holds."""
     with get_connection() as con:
-        row = con.execute("SELECT value FROM sync_meta WHERE key = %s", (_LAST_BACKUP_KEY,)).fetchone()
+        deleted = con.execute("SELECT value FROM sync_meta WHERE key = %s", (_LAST_DELETE_KEY,)).fetchone()
         changed = con.execute(
             """
             SELECT max(t) FROM (
                 SELECT max(GREATEST(created_at, updated_at, COALESCE(deleted_at, created_at))) AS t FROM holding_transactions
                 UNION ALL SELECT max(updated_at) FROM portfolios
+                UNION ALL SELECT max(updated_at) FROM portfolio_targets
                 UNION ALL SELECT max(updated_at) FROM sip_mandates
                 UNION ALL SELECT max(updated_at) FROM goals
                 UNION ALL SELECT max(created_at) FROM holding_alert_rules
             ) x
             """
         ).fetchone()[0]
-    return {"last_backup_at": datetime.datetime.fromisoformat(row[0]) if row and row[0] else None,
-            "last_change_at": changed}
+    if deleted and deleted[0]:
+        at = datetime.datetime.fromisoformat(deleted[0])
+        changed = at if changed is None or at > changed else changed
+    return changed
 
 
 def ledger_is_empty() -> bool:

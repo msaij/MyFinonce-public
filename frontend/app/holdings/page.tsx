@@ -284,9 +284,11 @@ function HoldingsContent() {
           const base = r.day_base as number | undefined;
           const from = r.prev_nav_date as string | null | undefined;
           const to = r.latest_date as string | null | undefined;
-          // A fund that skipped publishing (a holiday, or a late NAV) moves over several days at
-          // once; saying so keeps a three-day move from being compared as one day's.
-          const span = from && to ? Math.round((Date.parse(to) - Date.parse(from)) / 86_400_000) : 1;
+          // A fund that skipped NAVs it should have published, or publishes weekly, moves over
+          // several market days at once; saying so keeps that from being compared as one day's.
+          // Counted in market days, not calendar days: a Friday-to-Monday equity move is one
+          // session and was marked "3 days" every Monday.
+          const span = (r.move_market_days as number | null | undefined) ?? 1;
           return (
             <span
               className={toneOf(v as number) === "pos" ? "mf-pos" : toneOf(v as number) === "neg" ? "mf-neg" : ""}
@@ -296,7 +298,7 @@ function HoldingsContent() {
               {base ? (
                 <span className="block text-[0.7rem]">
                   {formatMovePct(((v as number) / base) * 100)}
-                  {span > 1 && <span style={{ color: "var(--mf-muted)" }}> · {span} days</span>}
+                  {span > 1 && <span style={{ color: "var(--mf-muted)" }}> · {span} market days</span>}
                 </span>
               ) : null}
             </span>
@@ -532,7 +534,16 @@ function HoldingsContent() {
                 tone={toneOf(k.total_gain)}
                 // Current value − Invested is before stamp duty; this tile is after it. Saying
                 // so is what makes the three tiles add up (to AMC unit-rounding paise).
-                sub={`${k.total_gain_pct !== null ? `${formatSignedPct(k.total_gain_pct, 2)}${k.avg_days_invested != null ? ` in ${investedForText(k.avg_days_invested)}` : ""}` : ""}${k.stamp_duty > 0 ? `${k.total_gain_pct !== null ? " · " : ""}after stamp duty` : ""}`}
+                // "vs avg funds" lives here: it is this tile's gain set against the same money in
+                // each fund's category average. It sat under Earning now, a forward rate it has
+                // nothing to do with, and coloured that tile's line.
+                sub={[
+                  k.total_gain_pct !== null ? `${formatSignedPct(k.total_gain_pct, 2)}${k.avg_days_invested != null ? ` in ${investedForText(k.avg_days_invested)}` : ""}` : "",
+                  k.stamp_duty > 0 ? "after stamp duty" : "",
+                  k.gain_vs_peers != null ? `${formatSignedInr(k.gain_vs_peers)} vs avg funds` : "",
+                ]
+                  .filter(Boolean)
+                  .join(" · ")}
                 subTone={toneOf(k.total_gain_pct ?? k.total_gain)}
                 tooltip={
                   <FormulaTooltip
@@ -558,6 +569,10 @@ function HoldingsContent() {
                             (k.sell_now_stt ?? 0) > 0 ? ` after ${formatInr(k.sell_now_stt ?? 0)} of STT` : " (no STT applies to your funds)"
                           }${k.sell_now_excluded ? `, leaving out ${k.sell_now_excluded} exchange-traded fund${k.sell_now_excluded === 1 ? "" : "s"}` : ""} (see If sold now in the Holdings table).`
                         : ""
+                    }${
+                      k.gain_vs_peers != null && k.peer_gain != null
+                        ? ` "vs avg funds": you made ${formatSignedInr(k.peer_gain + k.gain_vs_peers)}; the same money, paid in on the same dates (same allotment NAV date and stamp duty) into each fund's category average, would have made ${formatSignedInr(k.peer_gain)}.`
+                        : ""
                     }`}
                   />
                 }
@@ -573,23 +588,18 @@ function HoldingsContent() {
                 valueBackground={earningNowShade(k.earning_now_pct)}
                 sub={[
                   k.earning_now_per_day != null ? `≈ ${formatInrWhole((k.earning_now_per_day))} a day` : "",
-                  k.gain_vs_peers != null ? `${formatSignedInr(k.gain_vs_peers)} vs avg funds` : "",
                   k.earning_now_coverage_pct != null && k.earning_now_coverage_pct < 99.5 ? `on ${Math.round(k.earning_now_coverage_pct)}% of your money` : "",
                 ]
                   .filter(Boolean)
                   .join(" · ")}
-                subTone={k.gain_vs_peers != null ? toneOf(k.gain_vs_peers) : "neutral"}
+                subTone="neutral"
                 tooltip={
                   <FormulaTooltip
                     fixed
                     estHeight={480}
                     label="Earning now"
                     formula={"(1 + day)^365 − 1, day = Σ value × fund's day ÷ Σ value"}
-                    description={`What your money is earning at today's rates: each fund's day, weighted by how much you hold in it, then compounded to a year. A fund's day is read the way that shows its rate rather than its price swings. Liquid and overnight funds: the median day of interest in their weekend NAVs over the last ${k.earning_now_windows?.accrual ?? 14} days (no market is open on a weekend, so the move is interest alone). Arbitrage funds: the trend line through their last ${k.earning_now_windows?.trend ?? 60} days of NAVs, which one day's swing in futures prices barely moves. Other funds: their average day over the last ${k.earning_now_windows?.trailing ?? 30} days. The shade is measured against your ${EARNING_NOW_REFERENCE_PCT}% a year reference: grey at it, red below and green above, deeper the further away (full at ${EARNING_NOW_REFERENCE_PCT - EARNING_NOW_FULL_AT_PP}% and ${EARNING_NOW_REFERENCE_PCT + EARNING_NOW_FULL_AT_PP}%). The NAV is already net of the fund's expenses, so this is what you actually earn. The rupees a day are what today's value earns on an average day at that rate. It is a recent rate, not a forecast: liquid fund yields follow RBI rates, and arbitrage returns follow the futures premium. Equity funds are left out, because a month's move scaled to a year is noise.${
-                      k.gain_vs_peers != null && k.peer_gain != null
-                        ? ` "vs avg funds": you made ${formatSignedInr(k.peer_gain + k.gain_vs_peers)}; the same money, paid in on the same dates (same allotment NAV date and stamp duty) into each fund's category average, would have made ${formatSignedInr(k.peer_gain)}.`
-                        : ""
-                    }`}
+                    description={`What your money is earning at today's rates: each fund's day, weighted by how much you hold in it, then compounded to a year. A fund's day is read the way that shows its rate rather than its price swings. Liquid and overnight funds: the median day of interest in their weekend NAVs over the last ${k.earning_now_windows?.accrual ?? 14} days (no market is open on a weekend, so the move is interest alone). Arbitrage funds: the trend line through their last ${k.earning_now_windows?.trend ?? 60} days of NAVs, which one day's swing in futures prices barely moves. Other funds: their average day over the last ${k.earning_now_windows?.trailing ?? 30} days. The shade is measured against your ${EARNING_NOW_REFERENCE_PCT}% a year reference: grey at it, red below and green above, deeper the further away (full at ${EARNING_NOW_REFERENCE_PCT - EARNING_NOW_FULL_AT_PP}% and ${EARNING_NOW_REFERENCE_PCT + EARNING_NOW_FULL_AT_PP}%). The NAV is already net of the fund's expenses, so this is what you actually earn. The rupees a day are what today's value earns on an average day at that rate. It is a recent rate, not a forecast: liquid fund yields follow RBI rates, and arbitrage returns follow the futures premium. Equity funds are left out, because a month's move scaled to a year is noise.`}
                   />
                 }
               />
@@ -601,7 +611,7 @@ function HoldingsContent() {
                 tooltip={
                   <FormulaTooltip
                     label="XIRR"
-                    formula="Σ CFᵢ / (1 + r)^(tᵢ / 365.25) = 0"
+                    formula="Σ CFᵢ / (1 + r)^(tᵢ / 365) = 0"
                     description="The annual rate that makes every rupee you put in and took out, plus today's value, net to zero. Switches between your own funds are internal and excluded. Withheld until your money has been invested for 30 days on average (weighted by amount, not counted from your first rupee), because annualising a few days' return turns small moves into absurd yearly rates. A new purchase pushes the date back."
                   />
                 }
@@ -758,8 +768,8 @@ function HoldingsContent() {
                 onClick={() => { setActionError(null); backup.mutate(); }}
                 disabled={backup.isPending}
                 className="rounded-lg border px-3 py-1.5 text-xs font-semibold disabled:opacity-50"
-                style={{ ...btn, ...(backupQ.data?.backup_due ? { borderColor: "var(--mf-warning)" } : {}) }}
-                title="Every portfolio, transaction, SIP, goal and alert rule, for safe keeping. The ledger lives only in the app's database, so keep a recent copy somewhere else."
+                style={btn}
+                title="Every portfolio, transaction, SIP, goal and alert rule, as one file. The ledger is also backed up automatically."
               >
                 {backup.isPending ? "Preparing…" : "Download backup"}
               </button>
@@ -1031,26 +1041,33 @@ function LedgerHealth({
   );
 }
 
-/** When the ledger was last backed up, and a nudge once a backup is due: the ledger lives
- *  only in the app's database volume. */
+function agoText(iso: string): string {
+  const minutes = Math.max(0, Math.round((Date.now() - new Date(iso).getTime()) / 60000));
+  if (minutes < 1) return "just now";
+  if (minutes < 60) return `${minutes} min ago`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return `${hours} hour${hours === 1 ? "" : "s"} ago`;
+  return formatDate(iso.slice(0, 10));
+}
+
+/** What the automatic ledger backup last did. It never asks the owner to act: copies are
+ *  taken by the backend on its own, and only one that fails is worth a warning. */
 function BackupNote({ status }: { status: BackupStatus | undefined }) {
-  if (!status) return null;
-  const last = status.last_backup_at ? formatDate(status.last_backup_at.slice(0, 10)) : null;
-  const days = status.days_since_backup;
-  const ago = days == null ? "" : days < 1 ? "today" : `${Math.floor(days)} day${Math.floor(days) === 1 ? "" : "s"} ago`;
-  if (status.backup_due) {
+  if (!status?.automatic) return null;
+  if (status.error) {
     return (
       <div className="mt-2">
         <Banner level="warning">
-          {last ? `Your last backup was ${ago} (${last}), and the ledger has changed since.` : "You haven't downloaded a backup yet."} The
-          ledger is stored only in this app&apos;s database; keep a recent copy somewhere else with Download backup.
+          The automatic backup of your holdings failed{status.error_at ? ` ${agoText(status.error_at)}` : ""}: {status.error}.
+          {status.last_backup_at ? ` The last good copy is from ${agoText(status.last_backup_at)}.` : ""} It tries again every{" "}
+          {status.every_minutes} min.
         </Banner>
       </div>
     );
   }
-  return last ? (
-    <p className="mt-1 text-right text-[0.7rem]" style={{ color: "var(--mf-muted)" }}>
-      Last backup {ago} ({last}){status.changed_since_backup ? "; changed since" : ""}.
+  return status.last_backup_at ? (
+    <p className="mt-1 text-right text-[0.7rem]" style={{ color: "var(--mf-muted)" }} title={status.last_file ?? undefined}>
+      Backed up automatically {agoText(status.last_backup_at)} to {status.folder}.
     </p>
   ) : null;
 }

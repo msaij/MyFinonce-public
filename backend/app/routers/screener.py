@@ -5,6 +5,7 @@ from typing import Optional
 from fastapi import APIRouter, Depends
 from fastapi.responses import StreamingResponse
 
+from app.core import params
 from app.core.serialize import df_to_records, sanitize_floats
 from app.db import queries as db
 from app.db import riskometer
@@ -33,11 +34,13 @@ class ScreenerFilters:
         self.amc = amc
         self.broad_cat = broad_cat
         self.sub_cat = sub_cat
-        self.plan_type = plan_type
-        self.option_type = option_type
+        # Checked like the Overview's and Leaders' pickers (core/params.py): each distinct
+        # value is a cache key, and a typo got an empty page instead of an error.
+        self.plan_type = params.plan_type(plan_type)
+        self.option_type = params.option_type(option_type)
         self.search_term = search_term
-        self.start = start
-        self.end = end
+        self.start = params.window_date(start, "start")
+        self.end = params.window_date(end, "end")
         self.scheme_code = scheme_code
         self.max_expense_ratio = max_expense_ratio
         self.official_ter_only = official_ter_only

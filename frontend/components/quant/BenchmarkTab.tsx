@@ -48,7 +48,7 @@ export function BenchmarkTab({
               tooltip={
                 <FormulaTooltip
                   label="Beta"
-                  formula="\beta = \frac{\text{Cov}(R_p, R_b)}{\text{Var}(R_b)}"
+                  formula="β = Cov(Rp, Rb) / Var(Rb)"
                   description="1.0 moves in step with the benchmark; above 1 swings more, below 1 swings less."
                 />
               }
@@ -73,7 +73,7 @@ export function BenchmarkTab({
               tooltip={
                 <FormulaTooltip
                   label="Tracking error"
-                  formula="\text{TE} = \sigma(R_p - R_b)"
+                  formula="TE = σ(Rp − Rb), annualised"
                   description="How much the fund's daily return wanders from the benchmark's, annualised. Low for an index fund; higher means more active bets."
                 />
               }
@@ -100,7 +100,7 @@ export function BenchmarkTab({
           <h3 className="text-base font-bold" style={{ color: "var(--mf-fg)" }}>Style tilts</h3>
           <FormulaTooltip
             label="Four-factor model"
-            formula="R_i - R_f = \alpha + \beta_{mkt} MKT + \beta_{smb} SMB + \beta_{hml} HML + \beta_{wml} WML + \epsilon"
+            formula="Ri − Rf = α + β_mkt·MKT + β_smb·SMB + β_hml·HML + β_wml·WML + ε"
             description="A regression of the fund's daily returns on four Indian equity factors: the market (a Nifty 50 index fund), size (mid and small-cap funds' average minus large-cap), value and momentum. The factors are built from fund categories and index funds, not from stock-level data, so read the tilts as directions, not precise weights. Needs 60 shared trading days."
           />
         </div>

@@ -10,6 +10,7 @@ import datetime
 
 import pytest
 
+from app.sync import jobs
 from app import amfi_sync
 from app.db import connection
 from app.db import queries as db
@@ -94,6 +95,37 @@ def test_the_direct_plan_stops_being_labelled_regular(seeded, monkeypatch):
     assert result["plan_changed"] == 1
     assert _plans()[145834] == ("Direct", "Growth"), "its NAV is the fund's published Direct NAV"
     assert _plans()[145946][0] == "Regular", "already correct, left alone"
+
+
+def test_an_outage_is_reported_as_one_and_changes_nothing(seeded, monkeypatch):
+    """2-3 Dec 2026: AMFI's gateway answered 503 and the step said "no full trading day in
+    the last week" -- which sent the reader looking for a data problem on our side."""
+    from app.amfi_perf_client import IncompleteFeed
+
+    class DownClient:
+        def __init__(self, *a, **k):
+            pass
+
+        def fetch_latest_full(self, *a, **k):
+            raise IncompleteFeed("the feed gives no report date "
+                                 "(fundperformancefilters: HTTP Error 503: Service Unavailable)")
+
+    monkeypatch.setattr("app.amfi_perf_client.AmfiPerfClient", DownClient)
+    before = _plans()
+    result = amfi_sync.resolve_plan_options()
+
+    assert result["ok"] is False
+    assert "did not answer in full" in result["reason"]
+    assert "HTTP Error 503: Service Unavailable" in result["reason"]
+    assert "no full trading day" not in result["reason"]
+    assert "Nothing was changed" in result["reason"]
+    assert _plans() == before
+
+
+def test_a_quiet_week_still_says_no_full_trading_day(seeded, monkeypatch):
+    _feed(monkeypatch, [])
+    result = amfi_sync.resolve_plan_options()
+    assert result["ok"] is False and "no full trading day" in result["reason"]
 
 
 def test_resolution_stamps_nav_match_on_what_it_writes_and_nothing_else(seeded, monkeypatch):
@@ -182,29 +214,46 @@ def test_an_empty_feed_changes_nothing_and_says_so(seeded, monkeypatch):
     assert _plans() == before
 
 
-def test_full_refresh_runs_nav_then_resolution_then_ter_then_one_rebuild(seeded, monkeypatch):
-    """The order is a dependency chain, and the rebuild happens once at the end -- the TER
-    sync never rebuilt the summary table itself, so a new expense ratio used to stay
-    invisible to every page until some later NAV sync happened to do it."""
+def test_full_refresh_lands_its_navs_before_ter_runs_as_its_own_job(seeded, monkeypatch):
+    """The order is a dependency chain: resolution needs today's NAVs, TER matching reads the
+    plans. TER now runs as its own job after the chain's one rebuild, so the new NAVs reach
+    the pages without waiting on AMFI's TER portal (17 of a 19-minute refresh on 2026-11-20).
+    The TER job rebuilds once its figures are stored -- a TER sync that did not, every one
+    outside the full refresh, left a new expense ratio invisible until a later NAV sync."""
+    from app.db.connection import bump_data_version
+
     calls = []
     monkeypatch.setattr(amfi_sync, "sync_daily_nav",
                         lambda _trigger="manual", refresh_summary=True: (calls.append(f"nav(refresh={refresh_summary})"), (True, "5 NAVs"))[1])
     monkeypatch.setattr(amfi_sync, "restate_recent_navs",
                         lambda **kw: (calls.append("restate"), {"ok": True, "checked": 7, "restated": 1})[1])
-    monkeypatch.setattr(db, "normalize_nav_splits", lambda since=None: (calls.append("splits"), 0)[1])
+    monkeypatch.setattr(db, "record_nav_split_events", lambda since=None: (calls.append("splits"), {"applied": 0, "review": 0})[1])
     monkeypatch.setattr(amfi_sync, "resolve_plan_options",
                         lambda: (calls.append("resolve"), {"ok": True, "resolved": 3, "plan_changed": 1, "option_changed": 0})[1])
+    # A TER sync that stores something bumps the data version, as the real writes do.
     monkeypatch.setattr(amfi_sync, "sync_official_ter",
-                        lambda _trigger="manual": (calls.append("ter"), (True, "TER ok"))[1])
+                        lambda _trigger="manual", progress=None: (calls.append("ter"), bump_data_version(), (True, "TER ok"))[2])
     monkeypatch.setattr(db, "refresh_summary_table", lambda: calls.append("rebuild"))
+    monkeypatch.setattr(amfi_sync, "_evaluate_holdings_alerts", lambda: None)
+    monkeypatch.setattr("app.data_audit.run_data_audit", lambda trigger=None: (calls.append("audit"), {"run_id": 1, "summary": {}})[1])
 
-    result = amfi_sync.sync_all(_trigger="test")
+    result = jobs.run_full_refresh("test")
 
     # The restatement must sit between the NAV write and the split normaliser: after it
     # so today's row is there to compare, before it so filled-in days are normalised too.
-    assert calls == ["nav(refresh=False)", "restate", "splits", "resolve", "ter", "rebuild"]
-    assert result["ok"] is True and result["ter"]["ok"] is True
+    assert calls == ["nav(refresh=False)", "restate", "splits", "resolve", "rebuild", "audit", "ter", "rebuild", "audit"]
+    assert result["ok"] is True and "ter" not in result
     assert result["restatement"]["checked"] == 7 and result["restatement"]["restated"] == 1
+    ter = jobs.get_sync_job_status()["last"]["ter"]
+    assert ter["ok"] is True and ter["trigger"] == "test"
+
+
+def test_a_ter_sync_that_stored_nothing_does_not_rebuild(seeded, monkeypatch):
+    calls = []
+    monkeypatch.setattr(amfi_sync, "sync_official_ter", lambda _trigger="manual", progress=None: (False, "portal down"))
+    monkeypatch.setattr(db, "refresh_summary_table", lambda: calls.append("rebuild"))
+    jobs.run_sync_job("ter", "test", jobs._ter_body)
+    assert calls == []
 
 
 def test_a_restatement_failure_does_not_fail_a_good_nav_sync(seeded, monkeypatch):
@@ -215,7 +264,6 @@ def test_a_restatement_failure_does_not_fail_a_good_nav_sync(seeded, monkeypatch
 
     monkeypatch.setattr(amfi_sync, "restate_recent_navs", boom)
     monkeypatch.setattr(amfi_sync, "resolve_plan_options", lambda: {"ok": True, "resolved": 0, "plan_changed": 0, "option_changed": 0})
-    monkeypatch.setattr(amfi_sync, "sync_official_ter", lambda _trigger="manual": (True, "TER ok"))
     monkeypatch.setattr(db, "refresh_summary_table", lambda: None)
 
     result = amfi_sync.sync_all(_trigger="test")
@@ -231,33 +279,54 @@ def test_a_ter_outage_does_not_fail_a_good_nav_sync(seeded, monkeypatch):
     monkeypatch.setattr(amfi_sync, "sync_daily_nav", lambda _trigger="manual", refresh_summary=True: (True, "5 NAVs"))
     monkeypatch.setattr(amfi_sync, "restate_recent_navs", lambda **kw: {"ok": True})
     monkeypatch.setattr(amfi_sync, "resolve_plan_options", lambda: {"ok": True, "resolved": 0, "plan_changed": 0, "option_changed": 0})
-    monkeypatch.setattr(amfi_sync, "sync_official_ter", lambda _trigger="manual": (False, "portal returned no usable data"))
+    monkeypatch.setattr(amfi_sync, "sync_official_ter", lambda _trigger="manual", progress=None: (False, "portal returned no usable data"))
     monkeypatch.setattr(db, "refresh_summary_table", lambda: None)
+    monkeypatch.setattr(amfi_sync, "_evaluate_holdings_alerts", lambda: None)
+    monkeypatch.setattr("app.data_audit.run_data_audit", lambda trigger=None: {"run_id": 1, "summary": {}})
 
-    result = amfi_sync.sync_all(_trigger="test")
+    result = jobs.run_full_refresh("test")
 
     assert result["ok"] is True and result["nav"]["ok"] is True
-    assert result["ter"]["ok"] is False and "portal" in result["ter"]["message"]
+    ter = jobs.get_sync_job_status()["last"]["ter"]
+    assert ter["ok"] is False and "portal" in ter["message"]
 
 
 def test_resolution_is_skipped_when_the_nav_sync_failed(seeded, monkeypatch):
     monkeypatch.setattr(amfi_sync, "sync_daily_nav", lambda _trigger="manual", refresh_summary=True: (False, "AMFI unreachable"))
     monkeypatch.setattr(amfi_sync, "resolve_plan_options", lambda: pytest.fail("must not run without fresh NAVs"))
     monkeypatch.setattr(amfi_sync, "restate_recent_navs", lambda **kw: pytest.fail("must not run without fresh NAVs"))
-    monkeypatch.setattr(amfi_sync, "sync_official_ter", lambda _trigger="manual": (True, "TER ok"))
-    monkeypatch.setattr(db, "refresh_summary_table", lambda: None)
+    # Nothing was written, so neither the table nor the index is rebuilt (2026-12-05 03:31: six
+    # minutes rebuilding both after AMFI was unreachable); the audit still runs.
+    monkeypatch.setattr(db, "refresh_summary_table", lambda: pytest.fail("nothing changed to rebuild"))
+    monkeypatch.setattr(amfi_sync, "refresh_asset_class_index", lambda since=None: pytest.fail("nothing changed"))
+    audited = []
+    monkeypatch.setattr(amfi_sync, "_run_audit", lambda trigger: audited.append(trigger) or {"ok": True})
 
     result = amfi_sync.sync_all(_trigger="test")
     assert result["ok"] is False and result["resolve"]["ok"] is False
     # Recorded as skipped rather than left out, so the page still lists the step.
     assert result["splits"]["ok"] is False and "Skipped" in result["splits"]["reason"]
+    assert result["rebuild"]["ok"] is False and "Skipped" in result["rebuild"]["reason"]
+    assert result["index"] is None and audited == ["test"]
+
+
+def test_days_a_catch_up_filled_are_rebuilt_even_when_todays_file_fails(seeded, monkeypatch):
+    """The catch-up fills missed days from the history report before the chain; those NAVs
+    are stored, so the pages must show them though today's file then fails."""
+    monkeypatch.setattr(amfi_sync, "sync_daily_nav", lambda _trigger="manual", refresh_summary=True: (False, "AMFI unreachable"))
+    rebuilt = []
+    monkeypatch.setattr(db, "refresh_summary_table", lambda: rebuilt.append("table"))
+    monkeypatch.setattr(amfi_sync, "refresh_asset_class_index", lambda since=None: rebuilt.append("index") or {"ok": True})
+    monkeypatch.setattr(amfi_sync, "_run_audit", lambda trigger: {"ok": True})
+
+    result = amfi_sync.sync_all(_trigger="test", stored_before=True)
+    assert result["ok"] is False and rebuilt == ["table", "index"]
 
 
 def _quiet_chain(monkeypatch, calls):
     monkeypatch.setattr(amfi_sync, "sync_daily_nav", lambda _trigger="manual", refresh_summary=True: (True, "5 NAVs"))
     monkeypatch.setattr(amfi_sync, "restate_recent_navs", lambda **kw: {"ok": True})
     monkeypatch.setattr(amfi_sync, "resolve_plan_options", lambda: {"ok": True, "resolved": 0, "plan_changed": 0, "option_changed": 0})
-    monkeypatch.setattr(amfi_sync, "sync_official_ter", lambda _trigger="manual": (True, "TER ok"))
     monkeypatch.setattr(amfi_sync, "_evaluate_holdings_alerts", lambda: calls.append("alerts"))
     monkeypatch.setattr("app.data_audit.run_data_audit", lambda trigger=None: {"run_id": 1, "summary": {}})
 
@@ -273,12 +342,12 @@ def test_alerts_wait_while_recent_splits_are_unadjusted(seeded, monkeypatch):
     def broken(since=None):
         raise RuntimeError("statement timeout")
 
-    monkeypatch.setattr(amfi_sync, "normalize_splits", broken)
+    monkeypatch.setattr(amfi_sync, "record_splits", broken)
     amfi_sync.sync_all(_trigger="test")
     assert calls == []
 
-    monkeypatch.setattr(amfi_sync, "normalize_splits",
-                        lambda since=None: {"ok": False, "recent_ok": True, "rows_adjusted": 0, "reason": "full scan failed"})
+    monkeypatch.setattr(amfi_sync, "record_splits",
+                        lambda since=None: {"ok": False, "recent_ok": True, "applied": 0, "review": 0, "reason": "full scan failed"})
     amfi_sync.sync_all(_trigger="test")
     assert calls == ["alerts"]
 
@@ -288,14 +357,14 @@ def test_a_failed_rebuild_keeps_every_steps_record(seeded, monkeypatch):
     chain ran again three hours later though every step had landed."""
     calls = []
     _quiet_chain(monkeypatch, calls)
-    monkeypatch.setattr(amfi_sync, "normalize_splits", lambda since=None: {"ok": True, "recent_ok": True, "rows_adjusted": 0})
+    monkeypatch.setattr(amfi_sync, "record_splits", lambda since=None: {"ok": True, "recent_ok": True, "applied": 0, "review": 0})
 
     def boom():
         raise RuntimeError("disk full")
 
     monkeypatch.setattr(db, "refresh_summary_table", boom)
     result = amfi_sync.sync_all(_trigger="test")
-    assert result["ok"] is True and result["nav"]["ok"] is True and result["ter"]["ok"] is True
+    assert result["ok"] is True and result["nav"]["ok"] is True and result["resolve"]["ok"] is True
     assert result["rebuild"] == {"ok": False, "reason": "disk full"}
     assert calls == [], "alerts would judge a table that was not rebuilt"
 
@@ -436,3 +505,83 @@ def test_a_renamed_fund_is_placed_with_its_amc_by_brand():
                                         "Aditya Capital Mutual Fund"])
     assert amfi_sync._house_by_brand("Kotak Gold ETF Fund", brands) == "Kotak Mahindra Mutual Fund"
     assert amfi_sync._house_by_brand("Aditya Something Fund", brands) is None
+
+
+def test_a_much_smaller_snapshot_does_not_replace_the_stored_one(seeded, monkeypatch):
+    """The snapshot is replaced whole, so a fetch that lost part of the feed would drop those
+    funds' AUM and riskometer. A picture far smaller than the stored one is kept out."""
+    con = connection.get_connection()
+    try:
+        con.executemany(
+            "INSERT INTO amfi_fund_snapshot (fund_name, sub_category, as_of) VALUES (%s, 'Liquid', %s)",
+            [(f"Stored Fund {i}", datetime.date(2026, 9, 24)) for i in range(150)])
+    finally:
+        con.close()
+    _feed(monkeypatch, [{**MOTILAL, "_sub_category": "Liquid", "_category_id": 2, "dailyAUM": 1234.5}])
+    result = amfi_sync.resolve_plan_options()
+    assert result["snapshot_written"] == 0
+    assert "1 funds against 150 stored" in result["snapshot_refused"]
+    assert len(_snapshot()) == 150 and "Motilal Oswal Liquid Fund" not in _snapshot()
+    assert result["ok"] is True, "the plan and riskometer updates still went through"
+
+
+def test_a_snapshot_of_about_the_same_size_replaces_the_stored_one(seeded, monkeypatch):
+    con = connection.get_connection()
+    try:
+        con.execute("INSERT INTO amfi_fund_snapshot (fund_name, sub_category, as_of) VALUES ('Old Fund', 'Liquid', %s)",
+                    (datetime.date(2026, 9, 24),))
+    finally:
+        con.close()
+    _feed(monkeypatch, [{**MOTILAL, "_sub_category": "Liquid", "_category_id": 2, "dailyAUM": 1234.5}])
+    assert amfi_sync.resolve_plan_options()["snapshot_written"] == 1
+    assert list(_snapshot()) == ["Motilal Oswal Liquid Fund"]
+
+
+def _sources():
+    con = connection.get_connection()
+    try:
+        return {c: (ps, os_) for c, ps, os_ in con.execute(
+            "SELECT scheme_code, plan_source, option_source FROM schemes ORDER BY scheme_code").fetchall()}
+    finally:
+        con.close()
+
+
+def test_a_plan_the_navs_confirm_is_recorded_as_confirmed(seeded, monkeypatch):
+    """145946 is stored Regular with no recorded source, and its NAV is the feed's Regular
+    figure. The label stood, so nothing was written, and it read as 'origin unknown'."""
+    _feed(monkeypatch, [MOTILAL])
+    result = amfi_sync.resolve_plan_options()
+    assert result["plan_confirmed"] == 1
+    assert _plans()[145946][0] == "Regular" and _sources()[145946][0] == "nav_match"
+    assert _sources()[145834][0] == "nav_match", "the corrected one, as before"
+
+
+def test_a_growth_option_the_navs_confirm_is_recorded_and_idcw_is_not(seeded, monkeypatch):
+    con = connection.get_connection()
+    try:
+        con.execute("UPDATE schemes SET option_type = 'Growth' WHERE scheme_code = 145946")
+        con.execute("UPDATE schemes SET option_type = 'IDCW' WHERE scheme_code = 145834")
+    finally:
+        con.close()
+    _feed(monkeypatch, [MOTILAL])
+    result = amfi_sync.resolve_plan_options()
+    assert result["option_confirmed"] == 1
+    assert _sources()[145946][1] == "nav_match"
+    assert _sources()[145834][1] is None, "a unique NAV match says Growth; it cannot confirm an IDCW label"
+
+
+def test_a_confirmation_never_overwrites_a_recorded_source(seeded, monkeypatch):
+    con = connection.get_connection()
+    try:
+        con.execute("UPDATE schemes SET plan_source = 'amfi' WHERE scheme_code = 145946")
+    finally:
+        con.close()
+    _feed(monkeypatch, [MOTILAL])
+    assert amfi_sync.resolve_plan_options()["plan_confirmed"] == 0
+    assert _sources()[145946][0] == "amfi"
+
+
+def test_a_dry_run_counts_confirmations_and_writes_none(seeded, monkeypatch):
+    _feed(monkeypatch, [MOTILAL])
+    assert amfi_sync.resolve_plan_options(dry_run=True)["plan_confirmed"] == 1
+    assert _sources()[145946][0] is None

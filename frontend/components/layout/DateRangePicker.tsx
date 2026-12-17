@@ -9,7 +9,7 @@ import { errorText } from "@/lib/api/client";
 import { getMetaFilters, getMetaStatus } from "@/lib/api/meta";
 import { formatDate } from "@/lib/format";
 import { useUrlSync } from "@/lib/hooks";
-import { triggerText } from "@/lib/syncJobs";
+import { TER_DOWNLOAD_STEP, triggerText } from "@/lib/syncJobs";
 import {
   PRESET_OPTIONS,
   Preset,
@@ -94,7 +94,10 @@ export function DateRangePicker() {
       seenVersion.current = status.data_version;
       return;
     }
-    if (status.data_version !== seenVersion.current && !status.sync_activity && !status.backfill_running) {
+    // Except a TER sync still downloading: the download changes nothing a page shows, and
+    // it runs straight after the full refresh, whose new NAVs would otherwise wait for it.
+    const terDownloading = status.sync_activity?.kind === "ter" && status.sync_activity.step === TER_DOWNLOAD_STEP;
+    if (status.data_version !== seenVersion.current && (!status.sync_activity || terDownloading) && !status.backfill_running) {
       seenVersion.current = status.data_version;
       void queryClient.invalidateQueries({ predicate: (q) => q.queryKey[0] !== "meta-status" });
     }
@@ -102,8 +105,11 @@ export function DateRangePicker() {
 
   useEffect(() => {
     if (!status) return;
-    if (status.min_date && status.max_date) {
-      syncBounds(status.min_date, status.max_date, false);
+    // The market date, not the newest NAV: a liquid fund's weekend NAV published on Friday
+    // ended the window two days ahead, past the end date the API accepts.
+    const latest = status.market_date ?? status.max_date;
+    if (status.min_date && latest) {
+      syncBounds(status.min_date, latest, false);
       return;
     }
     const today = new Date().toISOString().slice(0, 10);
@@ -232,7 +238,7 @@ export function DateRangePicker() {
           ) : status?.is_stale ? (
             // The app's one NAV-freshness signal: it says so when AMFI has published newer NAVs.
             <>
-              ⚠️ NAVs only through {formatDate(status.max_date)}; AMFI has published up to{" "}
+              ⚠️ NAVs only through {formatDate(status.market_date ?? status.max_date)}; AMFI has published up to{" "}
               {status.expected_date ? formatDate(status.expected_date) : "a later day"} ·{" "}
               <Link href="/admin" className="font-semibold underline">
                 catch up in Data Management
@@ -241,7 +247,7 @@ export function DateRangePicker() {
             </>
           ) : (
             <>
-              🟢 Synced through {formatDate(status?.max_date)} | Active: {formatDate(start)} to {formatDate(end)} ({span}D)
+              🟢 Synced through {formatDate(status?.market_date ?? status?.max_date)} | Active: {formatDate(start)} to {formatDate(end)} ({span}D)
             </>
           )}
         </span>

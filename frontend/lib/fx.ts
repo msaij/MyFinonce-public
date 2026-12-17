@@ -1,5 +1,5 @@
 /**
- * USD -> INR for the Calculator page's rate tile, fetched by the browser (no key needed).
+ * USD -> INR for the Tools page's rate tile, fetched by the browser (no key needed).
  *
  * Primary: Coinbase's public exchange-rate endpoint, refreshed about every minute -- as
  * close to live as a free, keyless source gets. Fallback: ExchangeRate-API's open endpoint,

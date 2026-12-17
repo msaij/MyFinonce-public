@@ -534,7 +534,7 @@ export function BacktestPanel({ selectedCodes, schemeNames, start, end }: Backte
               value={ok.money_weighted_xirr_pct != null ? formatSignedPct(ok.money_weighted_xirr_pct, 2) : "—"}
               sub={ok.money_weighted_xirr_pct != null ? "Annual return on your actual cash flows" : xirrNoteText(ok.xirr_note, a?.min_annualise_days)}
               tone={toneOf(ok.money_weighted_xirr_pct ?? null)}
-              tooltip={<Tip label="XIRR" formula="Σ Cᵢ / (1 + r)^(tᵢ / 365.25) = 0" text="The single annual rate that makes every contribution (−) and the end value (+) net to zero on their exact dates. It is what YOUR money earned, so it depends on when the SIP instalments went in. Uses a 365.25-day year (Excel uses 365). Withheld when the window is under 30 days." />} />
+              tooltip={<Tip label="XIRR" formula="Σ Cᵢ / (1 + r)^(tᵢ / 365) = 0" text="The single annual rate that makes every contribution (−) and the end value (+) net to zero on their exact dates. It is what YOUR money earned, so it depends on when the SIP instalments went in. Uses a 365-day year, as Excel and your account statements do. Withheld when the window is under 30 days." />} />
           </div>
 
           {/* Time-weighted: what the fund mix did */}
@@ -543,7 +543,7 @@ export function BacktestPanel({ selectedCodes, schemeNames, start, end }: Backte
               value={formatSignedPct(withheld ? tm.total_return_pct ?? null : tm.cagr_pct ?? null, 2)}
               sub={withheld ? `Under ${a?.min_annualise_days ?? 30} days: not annualised` : `Total ${formatSignedPct(tm.total_return_pct ?? null, 2)} over the window`}
               tone={toneOf((withheld ? tm.total_return_pct : tm.cagr_pct) ?? null)}
-              tooltip={<Tip label="Time-weighted return" formula="index_t = index_{t−1} · (pre_t / V_{t−1}) · (V_t / (pre_t + F_t)); CAGR = (index_end / 100)^(365.25 / days) − 1" text="How the fund mix performed with the size and timing of your contributions removed: each day's return is chain-linked, and a contribution day is split at the purchase so the new money never counts as a return (stamp duty and exit loads do). Directly comparable with a fund's or an index's CAGR. For a lump sum without costs it equals the XIRR." />} />
+              tooltip={<Tip label="Time-weighted return" formula="index_t = index_{t−1} · (pre_t / V_{t−1}) · (V_t / (pre_t + F_t)); CAGR = (index_end / 100)^(365 / days) − 1" text="How the fund mix performed with the size and timing of your contributions removed: each day's return is chain-linked, and a contribution day is split at the purchase so the new money never counts as a return (stamp duty and exit loads do). Directly comparable with a fund's or an index's CAGR. For a lump sum without costs it equals the XIRR." />} />
             <StatCard title="Volatility (ann.)" value={tm.vol_annualized_pct != null ? `${tm.vol_annualized_pct.toFixed(2)}%` : "—"}
               sub={`σ of TWR returns × √${(a?.obs_per_year ?? tm.obs_per_year ?? 0).toFixed(0)}`}
               tooltip={<Tip label="Annualised volatility" formula="σ(r_t − expected growth over r_t's own span) × √(NAV dates per year)" text={`Standard deviation of the portfolio's time-weighted returns from one valuation date to the next, each measured around the portfolio's average growth over that return's own number of calendar days (a Monday return covers three days of accrual; for debt and liquid funds that accrual is the return, not risk). Annualised on how often the portfolio is actually valued around this window (${(a?.obs_per_year ?? 0).toFixed(1)} dates a year here, counted from the data: ~250 for equity funds, more when a fund that also prices weekends, like a liquid fund, is in the mix) -- not a fixed √252.`} />} />
@@ -679,7 +679,7 @@ export function BacktestPanel({ selectedCodes, schemeNames, start, end }: Backte
               <li>IDCW options: payouts are not added back, so an IDCW fund&apos;s return is understated by what it distributed. Prefer the Growth option.</li>
               <li>Units are not rounded to 3 decimals as an AMC does; minimum investment amounts are ignored.</li>
               <li>
-                Returns: XIRR uses a 365.25-day year; XIRR and CAGR are withheld under {a?.min_annualise_days ?? 30} days. Volatility and Sharpe are annualised on{" "}
+                Returns: XIRR and CAGR use a 365-day year; XIRR and CAGR are withheld under {a?.min_annualise_days ?? 30} days. Volatility and Sharpe are annualised on{" "}
                 {(a?.obs_per_year ?? 0).toFixed(1)} valuation dates a year (counted from these funds&apos; NAV dates around the window), with a {(a?.risk_free_rate_pct ?? 6.5).toFixed(1)}% risk-free rate
                 charged over each return&apos;s own calendar days.
               </li>

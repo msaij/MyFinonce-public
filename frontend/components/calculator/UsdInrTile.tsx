@@ -8,7 +8,7 @@ import { fetchUsdInr, isStale } from "@/lib/fx";
 const time = (ms: number) => new Date(ms).toLocaleTimeString("en-IN", { hour: "2-digit", minute: "2-digit", timeZone: "Asia/Kolkata" });
 const day = (ms: number) => new Date(ms).toLocaleDateString("en-IN", { day: "numeric", month: "short", timeZone: "Asia/Kolkata" });
 
-/** A compact USD -> INR rate for the Calculator page header, refreshed every minute while
+/** A compact USD -> INR rate for the Tools page header, refreshed every minute while
  *  the page is open (see lib/fx.ts for the sources). */
 export function UsdInrTile() {
   const { data, dataUpdatedAt, isError, isFetching, refetch } = useQuery({

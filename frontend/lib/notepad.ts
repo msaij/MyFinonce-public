@@ -1,5 +1,5 @@
 /**
- * The Calculator page's notepad: the note's text with its own undo and redo history, and how
+ * The Calculator tab's notepad: the note's text with its own undo and redo history, and how
  * it is kept in this browser. The browser's built-in undo cannot be capped or saved, and is
  * unreliable on a text box React controls, so the history lives here as plain data.
  */

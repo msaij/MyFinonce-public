@@ -1,0 +1,25 @@
+# syntax=docker/dockerfile:1
+# One image for every Dagster container: the web UI, the daemon, the code server and each
+# job run. Unlike the API image, the code is baked in, not bind-mounted: a run keeps the
+# code it started with, so a rebuild and restart never changes or kills a job mid-run --
+# the reason the backfills move here.
+FROM python:3.11-slim
+LABEL org.myfinonce.app=dagster
+
+ENV PYTHONPYCACHEPREFIX=/tmp/pycache \
+    PYTHONUNBUFFERED=1 \
+    TZ=Asia/Kolkata \
+    DAGSTER_HOME=/opt/dagster/home
+
+RUN apt-get update && apt-get install -y --no-install-recommends tzdata \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+COPY requirements.txt requirements-dagster.txt ./
+# Same short timeout and retries as the API image: stalled registry connections fail fast.
+RUN --mount=type=cache,target=/root/.cache/pip \
+    pip install --timeout 20 --retries 10 -r requirements.txt -r requirements-dagster.txt
+
+COPY orchestration/dagster.yaml /opt/dagster/home/dagster.yaml
+COPY orchestration/workspace.yaml /opt/dagster/workspace.yaml
+COPY app ./app

@@ -148,6 +148,36 @@ describe("ipoSignals", () => {
     expect(r.verdict.reasons.some((x) => x.startsWith("SME issue"))).toBe(true);
   });
 
+  it("reads an SME issue on its overall demand, since NSE publishes no QIB or HNI figures for it", () => {
+    // Watrana Rentals on its last day, 2026-11-23: 49.32x overall, and the page said
+    // "Consider skipping" -- an SME issue could score 1 at most, whatever its demand.
+    const smeLast = { ...lastDay, series: "SME" };
+    const blank = [row("1", "Qualified Institutional Buyers(QIBs)", 0, 0), row(null, "Total", 0, 0)];
+    const at = (times: number, ctx = smeLast) => ipoSignals(detail(blank), { ...ctx, subscription_times: times }, "2026-09-28").verdict;
+    expect(at(49.32).label).toBe("Borderline: small bet at most");
+    expect(at(49.32).reasons).toContain("Overall 49.32x: healthy");
+    expect(at(150).label).toBe("Worth a shot");
+    expect(at(8).label).toBe("Consider skipping");
+    expect(at(0.6).label).toBe("Consider skipping");
+    expect(at(150, { ...smeLast, status: "Closed" }).label).toBe("Closed: demand was strong");
+    expect(at(49.32, { ...smeLast, status: "Closed" }).label).toBe("Closed: demand was moderate");
+  });
+
+  it("takes an SME issue's minimum application from NSE's two-lot rule", () => {
+    const sme = { ...lastDay, series: "SME", subscription_times: 49.32 };
+    const withLabel = detail([row("3", "Individual Investors (IND category bidding for 2 Lots)", 0, 0), row(null, "Total", 0, 0)]);
+    const m = tile(ipoSignals(withLabel, sme, "2026-09-28"), "Minimum application");
+    expect(m?.value).toBe("Rs 29,920");
+    expect(m?.sub).toBe("2 lots of 55 = 110 shares × Rs 272");
+    expect(m?.about).toMatch(/as NSE's bid table states/);
+    // Before bidding opens there is no bid table: SEBI's two lots stand in, and say so.
+    const before = tile(ipoSignals(detail([row(null, "Total", 0, 0)]), { status: "Forthcoming", issue_start: "2026-09-30", issue_end: "2026-10-02", series: "SME" }, "2026-09-26"), "Minimum application");
+    expect(before?.value).toBe("Rs 29,920");
+    expect(before?.about).toMatch(/SEBI's minimum for an SME issue/);
+    // The mainboard stays at one lot.
+    expect(tile(ipoSignals(detail(strong), lastDay, "2026-09-28"), "Minimum application")?.value).toBe("Rs 14,960");
+  });
+
   it("shows employee quotas and their discount when the issue has them", () => {
     const rows = [...strong.slice(0, 3), row("4", "Employees", 1000, 1.2), strong[3]];
     const d = detail(rows, "Fresh Issue aggregating up to Rs. 5,000 million (including Employee reservation portion)");

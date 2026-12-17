@@ -10,15 +10,15 @@ import { UsdInrTile } from "@/components/calculator/UsdInrTile";
 import { useUrlSync } from "@/lib/hooks";
 
 /**
- * Calculator: a standalone page in the left menu, outside any group. The calculators sit in
+ * Tools: a standalone page in the left menu, outside any group. The tools sit in
  * pill tabs like the Overview page's, so each one gets the full page width;
- * the choice is kept in the URL (?tool=emi). Calculators are listed in
- * components/calculator/registry.ts. Nothing entered here leaves the browser; the EMI
+ * the choice is kept in the URL (?tool=loans). Calculators are listed in
+ * components/calculator/registry.ts. Nothing entered here leaves the browser; the Loans
  * calculator keeps its inputs in localStorage so a refresh keeps them.
  */
 export default function CalculatorPage() {
   return (
-    <Suspense fallback={<div className="p-6 text-sm">Loading calculators...</div>}>
+    <Suspense fallback={<div className="p-6 text-sm">Loading tools...</div>}>
       <CalculatorContent />
     </Suspense>
   );
@@ -27,7 +27,9 @@ export default function CalculatorPage() {
 function CalculatorContent() {
   const searchParams = useSearchParams();
   const [toolId, setToolId] = useState(() => {
-    const requested = searchParams.get("tool");
+    // "emi" is the Loans tab's old name: links and bookmarks to it still land there.
+    const raw = searchParams.get("tool");
+    const requested = raw === "emi" ? "loans" : raw;
     return CALCULATORS.some((c) => c.id === requested) ? (requested as string) : CALCULATORS[0].id;
   });
   useUrlSync({ tool: toolId !== CALCULATORS[0].id ? toolId : undefined });
@@ -47,7 +49,7 @@ function CalculatorContent() {
         </>
       }
     >
-      <h1 className="sr-only">Calculator</h1>
+      <h1 className="sr-only">Tools</h1>
       {/* The same pill tabs as the Overview page's Market / Categories / ... row. */}
       <nav aria-label="Calculators" className="flex flex-wrap gap-2">
         {CALCULATORS.map((c) => {

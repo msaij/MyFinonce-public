@@ -117,16 +117,18 @@ export interface RotationCategory {
   median_vol: number | null;
   median_drawdown: number | null;
   avg_ter: number | null;
-  /** Median fund return in each period of `periods`. */
+  /** How far the category ran ahead of (+) or behind (-) its own asset class in each period of
+   *  `periods`, in percentage points; null where it began a period with under 3 funds. */
   heat: (number | null)[];
 }
 
 export interface RotationResponse {
   categories: RotationCategory[];
-  /** Period start dates (ISO). */
+  /** Period start dates (ISO): whole periods that begin inside the window. */
   periods: string[];
-  market_period_median: (number | null)[];
-  unit: "week" | "month" | null;
+  /** The last period runs only to the window's end. */
+  partial_last: boolean;
+  unit: "month" | "quarter" | "year" | null;
   recent_days: number | null;
   market_median: number | null;
   market_recent_median: number | null;

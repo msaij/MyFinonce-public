@@ -1,5 +1,5 @@
 import datetime
-from typing import Optional
+from typing import Annotated, Optional
 
 from fastapi import APIRouter, HTTPException, Query
 
@@ -7,6 +7,10 @@ from app.core.serialize import sanitize_floats
 from app.services import quant_service
 
 router = APIRouter(prefix="/api/quant", tags=["quant"])
+
+#: The same bounds as Compare's and Holdings' risk-free rate: a typo of 650 for 6.50 used to
+#: go straight into Sharpe, Sortino, alpha and the factor regression.
+RiskFreePct = Annotated[float, Query(ge=0.0, le=20.0, description="Annual risk-free rate, %")]
 
 
 @router.get("/{scheme_code}")
@@ -18,7 +22,7 @@ def get_quant_analysis(
     end: Optional[datetime.date] = Query(None),
     bench_mode: str = Query("Category Benchmark (Synthesized Peer Average)"),
     custom_peer_code: Optional[int] = None,
-    risk_free_rate_pct: float = 6.50,
+    risk_free_rate_pct: RiskFreePct = 6.50,
 ) -> dict:
     actual_start = start_date or start
     actual_end = end_date or end
@@ -57,7 +61,7 @@ def get_factor_attribution(
     end_date: Optional[datetime.date] = Query(None),
     start: Optional[datetime.date] = Query(None),
     end: Optional[datetime.date] = Query(None),
-    risk_free_rate_pct: float = Query(6.50),
+    risk_free_rate_pct: RiskFreePct = 6.50,
 ) -> dict:
     actual_start = start_date or start
     actual_end = end_date or end
@@ -177,7 +181,7 @@ def get_tail_risk(
     end_date: Optional[datetime.date] = Query(None),
     start: Optional[datetime.date] = Query(None),
     end: Optional[datetime.date] = Query(None),
-    risk_free_rate_pct: float = Query(6.50),
+    risk_free_rate_pct: RiskFreePct = 6.50,
 ) -> dict:
     actual_start = start_date or start
     actual_end = end_date or end
@@ -234,7 +238,7 @@ def get_fee_drag(
     initial_capital: float = Query(100000.0, ge=0.0),
     horizons: Optional[str] = Query(None, description="Comma-separated horizons e.g. 1Y,3Y,5Y,10Y"),
 ) -> dict:
-    """Computes exact multi-horizon compounding fee drag and gross vs net alpha attribution."""
+    """Multi-horizon compounding fee drag: the Direct plan against the Regular plan of one fund."""
     from app.db import queries as db_queries
     from app.services import fee_drag, plan_matcher
 

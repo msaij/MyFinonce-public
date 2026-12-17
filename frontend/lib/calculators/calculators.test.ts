@@ -86,7 +86,7 @@ describe("powers and roots", () => {
   });
 });
 import { gst, percentChange, percentOf, percentShare } from "./percent";
-import { addMonths, durationLabel, emiSchedule, groupByYear, monthlyEmi, monthsToYears, yearsToMonths } from "./emi";
+import { addMonths, durationLabel, emiSchedule, groupByYear, monthlyEmi, monthsToYears, yearsToMonths } from "./loans";
 
 const val = (s: string) => {
   const r = evaluate(s);

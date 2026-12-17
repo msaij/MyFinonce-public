@@ -13,7 +13,24 @@ import urllib.parse
 from email.message import Message
 from unittest.mock import call, patch
 
-from app.amfi_ter_client import MAX_RETRY_AFTER_SECONDS, AmfiTerClient, _retry_after_seconds
+import pytest
+
+from app.amfi_ter_client import (MAX_RETRY_AFTER_SECONDS, RETRY_PASS_GIVE_UP_AFTER, AmfiTerClient,
+                                  _retry_after_seconds)
+
+
+@pytest.fixture(autouse=True)
+def _no_export_downloads(monkeypatch):
+    """No test reaches AMFI. A month with more than one page tries the whole-month export
+    first; here that download fails, so these tests exercise the page-by-page path exactly
+    as before. The export's own tests (test_amfi_ter_export.py) supply their files.
+    Refused as a rejected export, which goes straight to the pages, rather than as a dropped
+    connection, which would first wait to try the export once more."""
+    from app.amfi_ter_client import ExportRejected
+
+    def refuse(self, month):
+        raise ExportRejected("network disabled in tests")
+    monkeypatch.setattr(AmfiTerClient, "_download_export", refuse)
 
 
 def _page(rows, page_count):
@@ -72,12 +89,33 @@ class TestFetchMonthPagination:
         # Tried in the first pass and once more in the retry pass, then given up.
         assert [c.kwargs.get("final") for c in mock_fetch.call_args_list] == [False, True]
 
-    def test_empty_first_page_stops_immediately_without_spawning_a_pool(self):
-        client = AmfiTerClient()
+    def test_an_empty_first_page_that_reports_more_pages_is_a_refusal_not_an_empty_month(self):
+        """Pages 2+ already treated this as a refusal in disguise; page 1 ended the month
+        there and left it clean, so the sync fell back to last month's TER without a word."""
+        client = AmfiTerClient(retry_cooldown_seconds=0)
         with patch.object(client, "_fetch_page", return_value=_page([], 5)) as mock_fetch:
             rows = list(client.fetch_month("09-2026"))
         assert rows == []
-        mock_fetch.assert_called_once()
+        assert [c.kwargs.get("final") for c in mock_fetch.call_args_list] == [False, True], "retried once, no pool"
+        assert not client.month_is_clean("09-2026")
+        assert [s["blocking"] for s in client.month_shortfalls(0.05)] == [True]
+
+    def test_an_empty_first_page_recovered_on_the_retry_is_fetched_normally(self):
+        client = AmfiTerClient(retry_cooldown_seconds=0)
+        answers = iter([_page([], 2), _page([{"id": 1}], 2), _page([{"id": 2}], 2)])
+        with patch.object(client, "_fetch_page", side_effect=lambda *a, **k: next(answers)):
+            rows = list(client.fetch_month("09-2026"))
+        assert {r["id"] for r in rows} == {1, 2}
+        assert client.month_is_clean("09-2026")
+
+    def test_a_month_with_nothing_yet_is_a_clean_empty_month(self):
+        """What lets the daily sync fall back to last month early in a month."""
+        for page_count in (0, 1):
+            client = AmfiTerClient(retry_cooldown_seconds=0)
+            with patch.object(client, "_fetch_page", return_value=_page([], page_count)) as mock_fetch:
+                assert list(client.fetch_month("09-2026")) == []
+            mock_fetch.assert_called_once()
+            assert client.month_is_clean("09-2026")
 
 
 class _Resp:
@@ -181,6 +219,46 @@ class TestRetryPass:
         assert not client.month_is_clean("11-2026")
         (short,) = client.month_shortfalls(0.10)
         assert short["blocking"] and "could not be fetched at all" in short["text"]
+
+    def test_a_portal_failing_everything_is_not_walked_page_by_page(self):
+        """A portal failing every page used to cost three attempts at each one in the parallel
+        pass and three more in the retry pass, ~390 pages of them. A run of failures now
+        stops the parallel pass, and a run in the retry pass ends the month."""
+        client = AmfiTerClient()
+        requested = []
+        portal = _portal(lambda page, n: page != 1, page_count=40)
+
+        def urlopen(req, context=None, timeout=None):
+            requested.append(int(urllib.parse.parse_qs(urllib.parse.urlsplit(req.full_url).query)["page"][0]))
+            return portal(req, context, timeout)
+
+        with patch("app.amfi_ter_client.urllib.request.urlopen", side_effect=urlopen), \
+                patch("app.amfi_ter_client.time.sleep"):
+            rows = list(client.fetch_month("11-2026"))
+
+        assert rows == [{"id": 1}]
+        # Four sent at once, one more after each failure until the eighth: pages 2..12.
+        assert sorted(set(requested)) == list(range(1, 13))
+        # Pages 2..6 in the retry pass, then the other 34 given up on without a request.
+        assert len(requested) == 1 + 11 * 3 + RETRY_PASS_GIVE_UP_AFTER * 3
+        assert client.month_pages["11-2026"] == {"total": 40, "failed": 39, "first_failed": 0}
+        assert sorted(client.failed_pages) == list(range(2, 41))
+
+    def test_every_page_reports_progress(self):
+        """A month is one step of the sync; without these the page could not tell a slow
+        download from a stuck one."""
+        said = []
+        client = AmfiTerClient(progress=said.append)
+        portal = _portal(lambda page, n: page == 2 and n <= 3)
+        with patch("app.amfi_ter_client.urllib.request.urlopen", side_effect=portal), \
+                patch("app.amfi_ter_client.time.sleep"):
+            list(client.fetch_month("11-2026"))
+
+        assert said[0] == "Nov 2026: fetching page 1"
+        assert "Nov 2026: 1 of 3 pages fetched" in said
+        assert "Nov 2026: 2 of 3 pages fetched, 1 to retry" in said
+        assert said[-2:] == ["Nov 2026: waiting 30 s, then retrying 1 page(s) one at a time",
+                             "Nov 2026: retrying page 1 of 1 one at a time"]
 
     def test_a_month_without_refusals_never_waits_for_a_cool_down(self):
         client = AmfiTerClient()

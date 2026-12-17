@@ -241,7 +241,7 @@ def _asof_index(index: pd.DatetimeIndex, day: datetime.date) -> pd.Timestamp:
 
 
 @cached(ttl=600, maxsize=64)
-def _timeseries_cached(pid_key: str, ledger_v: int, data_v: int) -> Dict[str, Any]:
+def _timeseries_cached(pid_key: str, ledger_v: int, data_v: int, _day: datetime.date) -> Dict[str, Any]:
     from app.db import queries as db  # read-only use of the façade
 
     portfolio_ids = svc.resolve_portfolio_ids(pid_key)
@@ -262,6 +262,11 @@ def _timeseries_cached(pid_key: str, ledger_v: int, data_v: int) -> Dict[str, An
         return {"empty": True, "portfolio_ids": portfolio_ids}
     # A new frame, not an in-place edit: the loader is cached, and its result is shared.
     nav_long = nav_long.assign(nav_date=pd.to_datetime(nav_long["nav_date"]))
+    # Nothing dated after today: liquid funds publish weekend NAVs in advance on Friday, and the
+    # book would otherwise run two days ahead of the calendar (holdings_service.cap_meta_to_today).
+    nav_long = nav_long[nav_long["nav_date"] <= pd.Timestamp(svc._today())]
+    if nav_long.empty:
+        return {"empty": True, "portfolio_ids": portfolio_ids}
     nav = nav_long.pivot_table(index="nav_date", columns="scheme_code", values="nav", aggfunc="last").sort_index().ffill()
 
     held_nav = nav.reindex(columns=codes)
@@ -467,7 +472,7 @@ def _timeseries_cached(pid_key: str, ledger_v: int, data_v: int) -> Dict[str, An
 
 def timeseries(pid: str) -> Dict[str, Any]:
     """Cached per (view, ledger version, market-data version). Read-only."""
-    return _timeseries_cached(svc.view_key(pid), svc.ledger_version(), get_data_version())
+    return _timeseries_cached(svc.view_key(pid), svc.ledger_version(), get_data_version(), svc._today())
 
 
 def _dates(idx: pd.DatetimeIndex) -> List[str]:
@@ -482,8 +487,11 @@ def _series(s: Optional[pd.Series], ndigits: int = 4) -> Optional[List[Optional[
 
 # --- Performance -----------------------------------------------------------------------
 
+#: Each window starts on the same calendar date N months back, as fact sheets and AMC
+#: statements measure "1Y" or "3Y" (they were fixed day counts, 365 and 1095, which a leap
+#: day pushes a day late).
 PERIODS: List[Tuple[str, Optional[int]]] = [
-    ("1M", 30), ("3M", 91), ("6M", 182), ("1Y", 365), ("3Y", 1095), ("5Y", 1826), ("Since start", None),
+    ("1M", 1), ("3M", 3), ("6M", 6), ("1Y", 12), ("3Y", 36), ("5Y", 60), ("Since start", None),
 ]
 
 
@@ -765,9 +773,9 @@ def performance(pid: str) -> Dict[str, Any]:
     end = idx[-1]
 
     periods = []
-    for label, days in PERIODS:
-        since = days is None
-        start = first if since else end - pd.Timedelta(days=days)
+    for label, months in PERIODS:
+        since = months is None
+        start = first if since else end - pd.DateOffset(months=months)
         if not since and start < first:
             continue
         twr = _annualise(_period_return(ts["twr"], start, end), start, end)

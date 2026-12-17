@@ -7,7 +7,11 @@ export interface MetaStatus {
   nav_count: number;
   file_size_mb: number;
   min_date: string | null;
+  /** The newest NAV stored. Liquid and overnight funds publish weekend NAVs ahead, so this
+   *  can be a day or two in the future: windows and "synced through" use market_date. */
   max_date: string | null;
+  /** The newest date most funds' NAVs have reached. */
+  market_date?: string | null;
   db_path: string;
   is_stale: boolean;
   expected_date: string | null;

@@ -172,7 +172,7 @@ function OverviewContent() {
               // Opens below the icon: above, this long text ran off the top of the page.
               fixed
               label="Equity breadth"
-              description={`Share of Indian equity funds whose NAV rose over the window${windowText ? ` (${windowText})` : ""}. Each fund counts once (its Direct plan when all plans are shown), priced across the whole window; IDCW plans are left out because a payout lowers the NAV and would count as a fall. Debt and cash funds rise in almost any window, so counted together with equity they hid how broad a fall was.${otherClasses ? ` Other classes: ${otherClasses}.` : ""}${marketBreadth != null ? ` Every class together: ${marketBreadth.toFixed(1)}% of ${kpis?.ranked_funds.toLocaleString()} funds.` : ""}`}
+              description={`Share of Indian equity funds whose NAV rose over the window${windowText ? ` (${windowText})` : ""}. Each fund counts once (its Direct plan when all plans are shown), priced across the whole window; IDCW plans are left out because a payout lowers the NAV and would count as a fall.${kpis ? ` Funds that launched, stopped pricing or went over a month without a NAV inside the window have no return over all of it and are left out too: ${kpis.excluded_partial_window.toLocaleString()} schemes here, so a long window describes only funds that existed when it opens.` : ""} Debt and cash funds rise in almost any window, so counted together with equity they hid how broad a fall was.${otherClasses ? ` Other classes: ${otherClasses}.` : ""}${marketBreadth != null ? ` Every class together: ${marketBreadth.toFixed(1)}% of ${kpis?.ranked_funds.toLocaleString()} funds.` : ""}`}
             />
           }
         />

@@ -5,13 +5,22 @@ import numpy as np
 import pandas as pd
 import scipy.stats as stats
 from typing import Dict, Any, Optional, Tuple
-from app.core.cache import cached
+from app.core import cache as _cache
+from app.core.cache import MARKET_DATA_TTL_SECONDS, cached, on_clear
 from app.db.connection import get_connection, fetchdf
 
 logger = logging.getLogger(__name__)
 
 _ts_cache: Dict[Tuple, Tuple[pd.DataFrame, Dict[str, Any]]] = {}
 _ts_cache_lock = threading.Lock()
+
+
+@on_clear
+def _drop_cached_timeseries() -> None:
+    """Keyed on the NAV frame's length and end points, an entry outlived a restatement or
+    split repair of the NAVs between them: dropped on every data change instead."""
+    with _ts_cache_lock:
+        _ts_cache.clear()
 
 # --- Annualization base -------------------------------------------------------------------
 #
@@ -27,6 +36,10 @@ _ts_cache_lock = threading.Lock()
 
 TRADING_DAYS_PER_YEAR = 252.0
 CALENDAR_DAYS_PER_YEAR = 365.25
+#: The year a return is annualised over: 365 days, as AMFI's and every fact sheet's CAGR, and
+#: Excel's XIRR (portfolio_sim.XIRR_DAYS_PER_YEAR), so a lump sum's CAGR equals its XIRR.
+#: CALENDAR_DAYS_PER_YEAR above stays 365.25: it counts observations per year, not returns.
+RETURN_DAYS_PER_YEAR = 365.0
 OBS_PER_YEAR_ATTR = "obs_per_year"
 
 
@@ -102,8 +115,8 @@ def calendar_day_cagr(cum_return: float, start_date, end_date) -> float:
     CAGR headline number computed the same way in compute_risk_adjusted_metrics."""
     total_days = max(1, (pd.Timestamp(end_date) - pd.Timestamp(start_date)).days)
     if total_days >= 30:
-        return ((1.0 + cum_return) ** (365.25 / total_days)) - 1.0
-    return cum_return * (365.25 / total_days)
+        return ((1.0 + cum_return) ** (RETURN_DAYS_PER_YEAR / total_days)) - 1.0
+    return cum_return * (RETURN_DAYS_PER_YEAR / total_days)
 
 
 def compute_daily_returns(df: pd.DataFrame) -> pd.DataFrame:
@@ -165,6 +178,7 @@ def prepare_fund_timeseries(
             if cache_key in _ts_cache:
                 df_res, cov = _ts_cache[cache_key]
                 return with_obs_per_year(df_res.copy(), cov[OBS_PER_YEAR_ATTR]), dict(cov)
+    started_gen = _cache.generation()
 
     df = df_raw.copy()
     df["nav_date"] = pd.to_datetime(df["nav_date"])
@@ -238,9 +252,10 @@ def prepare_fund_timeseries(
 
     if cache_key is not None:
         with _ts_cache_lock:
-            if len(_ts_cache) > 200:
-                _ts_cache.clear()
-            _ts_cache[cache_key] = (df_window.copy(), dict(coverage))
+            if _cache.generation() == started_gen:   # no data change while this computed
+                if len(_ts_cache) > 200:
+                    _ts_cache.clear()
+                _ts_cache[cache_key] = (df_window.copy(), dict(coverage))
 
     return df_window, coverage
 
@@ -544,10 +559,16 @@ def compute_risk_adjusted_metrics(
     # OWN span inside period_risk_ratios (see rf_per_interval): a flat per-observation rate
     # turned Quant Liquid's 6.10% year (below a 6.5% Rf) into a Sharpe of +2.98.
 
-    # Return metrics
-    total_ret = (navs[-1] - navs[0]) / navs[0]
-    total_days = max(1, (df_clean["nav_date"].iloc[-1] - df_clean["nav_date"].iloc[0]).days)
-    cagr = calendar_day_cagr(total_ret, df_clean["nav_date"].iloc[0], df_clean["nav_date"].iloc[-1])
+    # Return metrics: from the window's first NAV. A series that starts inside the window (a
+    # portfolio's, from its first purchase) has no return on that first day, and measuring from
+    # the first RETURN dropped its first move -- the Holdings Risk tab read 1.09% where the
+    # Performance tab, on the same series, read 1.19%. A fund's window (Quant) has a return on
+    # its first day from the NAV before it, so the two are the same row there.
+    first = df.dropna(subset=["nav"]).iloc[0]
+    base_nav, base_date = float(first["nav"]), first["nav_date"]
+    total_ret = (navs[-1] - base_nav) / base_nav
+    total_days = max(1, (df_clean["nav_date"].iloc[-1] - base_date).days)
+    cagr = calendar_day_cagr(total_ret, base_date, df_clean["nav_date"].iloc[-1])
 
     # Volatility, Sharpe, Sortino: one definition shared with the Compare tab
     # (period_risk_ratios) -- volatility around each return's expected growth over its own
@@ -830,8 +851,11 @@ def run_monte_carlo_simulation(
     # Terminal outcomes
     terminals = paths[:, -1]
     prob_profit = (np.sum(terminals >= initial_capital) / n_simulations) * 100.0
-    prob_beat_inf = (np.sum(terminals >= initial_capital * 1.06) / n_simulations) * 100.0
-    prob_beat_12 = (np.sum(terminals >= initial_capital * 1.12) / n_simulations) * 100.0
+    # 6% and 12% a YEAR, compounded over the horizon. They were flat 6% and 12% in total, which
+    # over five years any liquid fund clears: "100% chance of beating 12%" at ~7% a year.
+    years = n_days / obs_per_year
+    prob_beat_inf = (np.sum(terminals >= initial_capital * 1.06 ** years) / n_simulations) * 100.0
+    prob_beat_12 = (np.sum(terminals >= initial_capital * 1.12 ** years) / n_simulations) * 100.0
 
     exp_terminal = np.mean(terminals)
     median_terminal = np.median(terminals)
@@ -917,7 +941,7 @@ def _peer_average_returns(w: pd.DataFrame, last_ever: pd.Series) -> pd.Series:
     return rets.mean(axis=1, skipna=True).dropna()
 
 
-@cached(ttl=600)
+@cached(ttl=MARKET_DATA_TTL_SECONDS)
 def get_synthetic_category_benchmark(
     category: str,
     start_date: Optional[datetime.date] = None,
@@ -989,6 +1013,9 @@ def get_synthetic_category_benchmark(
               -- whose Growth funds are named for the stocks they pick, not for a payout.
               AND scheme_name !~* 'dividend(?!\\s*yield)'
               AND scheme_name !~* 'segregat'
+              -- Unclaimed, bonus and legacy plans (app/plan_variant.py): an unclaimed plan
+              -- parked at a fixed NAV added a flat day to every peer average it joined.
+              AND plan_variant IS NULL
             """, (labels,)))
         if exclude_scheme_code is not None and not schemes.empty:
             schemes = schemes[schemes["scheme_code"] != int(exclude_scheme_code)]
@@ -1004,7 +1031,7 @@ def get_synthetic_category_benchmark(
         if not codes:
             return pd.DataFrame()
         navs = fetchdf(con.execute(
-            "SELECT scheme_code, nav_date, nav FROM nav_history WHERE scheme_code = ANY(%s) AND nav > 0 "
+            "SELECT scheme_code, nav_date, nav FROM nav_adjusted WHERE scheme_code = ANY(%s) AND nav > 0 "
             "AND (%s::date IS NULL OR nav_date >= %s::date) AND (%s::date IS NULL OR nav_date <= %s::date)",
             (codes, lookback_start, lookback_start, end_date, end_date)))
         last_ever = fetchdf(con.execute(

@@ -28,46 +28,6 @@
   --mf-fg: #0f172a;
 }
 
-.dark {
-  color-scheme: dark;
-  --mf-bg: #0b0f19;
-  --mf-card-bg: #1e293b;
-  --mf-border: rgba(148, 163, 184, 0.2);
-  --mf-fg: #f8fafc;
-  --mf-muted: #94a3b8;
-
-  --mf-success: #34d399;
-  --mf-success-bg: rgba(52, 211, 153, 0.12);
-  --mf-danger: #f87171;
-  --mf-danger-bg: rgba(248, 113, 113, 0.10);
-  --mf-warning: #fbbf24;
-  --mf-warning-bg: rgba(251, 191, 36, 0.12);
-  --mf-accent: #60a5fa;
-  --mf-accent-bg: rgba(96, 165, 250, 0.12);
-
-  --mf-chart-1: #60A5FA;
-  --mf-chart-2: #34D399;
-  --mf-chart-3: #F87171;
-  --mf-chart-4: #FBBF24;
-  --mf-chart-5: #A78BFA;
-  --mf-chart-6: #38BDF8;
-}
-
-/*
- * Chart data-series palette -- NEW, consolidating what used to be hardcoded
- * hex literals scattered across every page's Plotly configs in the old app
- * (see the migration plan's design-tokens section). Referenced from
- * lib/format.ts / chart-building code, not from Tailwind classes.
- */
-:root {
-  --mf-chart-1: #2563EB;
-  --mf-chart-2: #059669;
-  --mf-chart-3: #DC2626;
-  --mf-chart-4: #D97706;
-  --mf-chart-5: #7C3AED;
-  --mf-chart-6: #0EA5E9;
-}
-
 body {
   background: var(--mf-bg);
   color: var(--mf-fg);
@@ -76,21 +36,6 @@ body {
 select option {
   background-color: #ffffff;
   color: #0f172a;
-}
-
-.dark select option {
-  background-color: #1e293b;
-  color: #f8fafc;
-}
-
-.dark .info-icon .tooltip-box {
-  background-color: #1e293b;
-  color: #f8fafc;
-  border-color: #334155;
-}
-
-.dark .info-icon .tooltip-box::after {
-  border-color: #1e293b transparent transparent transparent;
 }
 
 /*

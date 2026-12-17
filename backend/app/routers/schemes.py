@@ -10,6 +10,9 @@ from app.db import riskometer
 
 router = APIRouter(prefix="/api/schemes", tags=["schemes"])
 
+#: The Screener's trajectory chart plots at most 15 funds and a scheme's own page one.
+MAX_NAV_HISTORY_CODES = 20
+
 
 @router.get("/search")
 def search(
@@ -42,7 +45,14 @@ def nav_history(
     /api/schemes/nav-history would be captured there instead (scheme_code:int
     would then fail to parse "nav-history" and return a 422 instead of ever
     reaching this endpoint)."""
-    scheme_codes = [int(c) for c in codes.split(",") if c.strip()]
+    try:
+        scheme_codes = list(dict.fromkeys(int(c) for c in codes.split(",") if c.strip()))
+    except ValueError:
+        # Was a 500: int() raised straight out of the route.
+        raise HTTPException(status_code=422, detail="codes must be comma-separated AMFI scheme codes")
+    if len(scheme_codes) > MAX_NAV_HISTORY_CODES:
+        # Every NAV of every listed fund comes back: an unbounded list is an unbounded read.
+        raise HTTPException(status_code=422, detail=f"At most {MAX_NAV_HISTORY_CODES} scheme codes per request")
     df = db.get_nav_history_dataframe(scheme_codes, start_date=start, end_date=end)
     return df_to_records(df)
 
@@ -104,40 +114,6 @@ def get_scheme_profile(scheme_code: int) -> dict:
         for horizon, column in PEER_RANK_HORIZONS
     }
     return sanitize_floats(profile)
-
-
-@router.get("/{scheme_code}/fee-drag")
-def fee_drag_attribution(
-    scheme_code: int,
-    paired_scheme_code: Optional[int] = Query(None),
-    initial_capital: float = Query(100000.0, ge=0.0),
-    horizons: Optional[str] = Query(None),
-) -> dict:
-    from app.services import fee_drag, plan_matcher
-
-    profile, _ = db.get_scheme_profile(scheme_code)
-    if not profile:
-        raise HTTPException(status_code=404, detail=f"Scheme {scheme_code} not found")
-
-    target_paired = paired_scheme_code or plan_matcher.find_paired_scheme(scheme_code)
-    plan_type = str(profile.get("plan_type") or "").strip().lower()
-    scheme_name = str(profile.get("scheme_name") or "").strip().lower()
-    is_direct = "direct" in plan_type or "direct" in scheme_name
-
-    d_code = scheme_code if is_direct else target_paired
-    r_code = target_paired if is_direct else scheme_code
-
-    h_list = [h.strip().upper() for h in horizons.split(",")] if horizons else ["1Y", "3Y", "5Y", "10Y"]
-    res = fee_drag.compute_fee_drag_attribution(
-        direct_scheme_code=d_code,
-        regular_scheme_code=r_code,
-        horizons=h_list,
-        initial_capital=initial_capital,
-    )
-    res["is_direct"] = is_direct
-    res["queried_scheme_code"] = scheme_code
-    res["paired_scheme_code"] = target_paired
-    return sanitize_floats(res)
 
 
 @router.get("/{scheme_code}")

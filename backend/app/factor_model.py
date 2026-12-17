@@ -21,7 +21,8 @@ import pandas as pd
 import scipy.stats as stats
 import plotly.graph_objects as go
 
-from app.core.cache import cached
+from app.core import cache as _cache
+from app.core.cache import cached, on_clear
 from app.db.connection import get_connection, fetchdf
 
 _attr_cache: Dict[Tuple, Dict[str, Any]] = {}
@@ -80,6 +81,7 @@ def compute_multivariate_factor_attribution(
         with _attr_lock:
             if cache_key in _attr_cache:
                 return _attr_cache[cache_key].copy()
+    started_gen = _cache.generation()
 
     core_cols = ["mkt_excess", "smb", "hml"]
     for col in core_cols:
@@ -270,9 +272,10 @@ def compute_multivariate_factor_attribution(
 
     if cache_key is not None:
         with _attr_lock:
-            if len(_attr_cache) > 200:
-                _attr_cache.clear()
-            _attr_cache[cache_key] = res
+            if _cache.generation() == started_gen:   # no data change while this computed
+                if len(_attr_cache) > 200:
+                    _attr_cache.clear()
+                _attr_cache[cache_key] = res
 
     return res
 
@@ -335,7 +338,7 @@ def _scheme_return_sql(scheme_code: int, alias: str) -> str:
         SELECT nav_date,
                (nav - LAG(nav) OVER (ORDER BY nav_date)) /
                NULLIF(LAG(nav) OVER (ORDER BY nav_date), 0) as {alias}
-        FROM nav_history
+        FROM nav_adjusted
         WHERE scheme_code = {int(scheme_code)}
         ORDER BY nav_date ASC
     """
@@ -377,12 +380,13 @@ def _compute_base_factor_returns(rf_daily: float = 0.00025) -> Tuple[pd.DataFram
                     'Equity Scheme - Contra Fund'
                 )
                 AND s.plan_type = 'Direct' AND s.option_type = 'Growth'
+                AND s.plan_variant IS NULL
             ),
             diffs AS (
                 SELECT cf.category, n.nav_date,
                        (n.nav - LAG(n.nav) OVER (PARTITION BY n.scheme_code ORDER BY n.nav_date)) /
                        NULLIF(LAG(n.nav) OVER (PARTITION BY n.scheme_code ORDER BY n.nav_date), 0) as ret
-                FROM nav_history n
+                FROM nav_adjusted n
                 JOIN cat_funds cf ON n.scheme_code = cf.scheme_code
             )
             SELECT category, nav_date, AVG(ret) as cat_ret
@@ -468,14 +472,16 @@ def _compute_base_factor_returns(rf_daily: float = 0.00025) -> Tuple[pd.DataFram
 
 def _load_base_factor_panel(rf_daily: float = 0.00025) -> Tuple[pd.DataFrame, Dict[str, Any]]:
     global _cached_base_factor_df, _factor_cache_time, _cached_factor_source
-    now = time.time()
-    if _cached_base_factor_df is None or (now - _factor_cache_time >= 3600):
-        with _factor_lock:
-            now = time.time()
-            if _cached_base_factor_df is None or (now - _factor_cache_time >= 3600):
-                _cached_base_factor_df, _cached_factor_source = _compute_base_factor_returns(rf_daily=rf_daily)
-                _factor_cache_time = now
-    return _cached_base_factor_df.copy(), dict(_cached_factor_source or {})
+    # Read under the lock into locals: a data change (_drop_cached_results) sets the panel to
+    # None under this lock, and a read outside it could see the panel, lose it to the clear,
+    # and then call .copy() on None.
+    with _factor_lock:
+        now = time.time()
+        if _cached_base_factor_df is None or (now - _factor_cache_time >= 3600):
+            _cached_base_factor_df, _cached_factor_source = _compute_base_factor_returns(rf_daily=rf_daily)
+            _factor_cache_time = now
+        panel, source = _cached_base_factor_df, _cached_factor_source
+    return panel.copy(), dict(source or {})
 
 
 def get_indian_factor_returns(
@@ -605,8 +611,26 @@ def build_factor_figures(attribution: Dict[str, Any], scheme_name: str) -> Dict[
             "factor_waterfall": fig_wf.to_plotly_json(),
             "factor_decomposition": fig_decomp.to_plotly_json(),
         }
+        if len(_figs_cache) > 200:   # bounded like _attr_cache: it grew with every fund viewed
+            _figs_cache.clear()
         _figs_cache[cache_key] = res
         return res
+
+
+@on_clear
+def _drop_cached_results() -> None:
+    """Every data change (bump_data_version) drops this module's caches: keyed on a series'
+    length and end points, they kept a result from before a NAV restatement or split repair
+    rewrote the middle of the series, and the factor panel kept its proxies' old NAVs for
+    up to an hour."""
+    global _cached_base_factor_df, _cached_factor_source
+    with _attr_lock:
+        _attr_cache.clear()
+    with _figs_lock:
+        _figs_cache.clear()
+    with _factor_lock:
+        _cached_base_factor_df = None
+        _cached_factor_source = None
 
 
 def _warmup_factor_model() -> None:

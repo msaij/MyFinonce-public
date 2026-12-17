@@ -30,7 +30,8 @@ COPY . .
 # rebuild. Rebuild (`scripts\dev.ps1 backend-image`) only when requirements.txt changes.
 EXPOSE 8000
 
-# --workers 1 is deliberate: in-process caches, WRITE_LOCK, BACKFILL_STATE, and
-# the AMFI schedule thread are process-local. A future app.worker extraction
-# would be required before raising --workers. Do not change in this program.
+# --workers 1 is deliberate: in-process caches, BACKFILL_STATE, and the AMFI schedule
+# thread are process-local. (WRITE_LOCK no longer is: it is a Postgres advisory lock, so
+# Dagster runs in their own containers take turns with this process.) Moving the jobs to
+# Dagster is the extraction that would allow raising --workers. Do not change before then.
 CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "1"]

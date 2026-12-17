@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import logging
 
+from app import plan_variant
 from app.db.connection import get_connection
 
 logger = logging.getLogger(__name__)
@@ -481,6 +482,242 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_htxn_mandate_instalment
     WHERE deleted_at IS NULL AND sip_mandate_id IS NOT NULL AND scheduled_date IS NOT NULL;
 """
 
+# Every TER write is logged and journaled, so one that went wrong can be put back exactly.
+# Before this, a TER write that replaced a month (an "authoritative" one) deleted every
+# stored day the incoming batch did not repeat, with no record of what was there: a short
+# or misread download would have erased good history beyond recovery, and on 2026-11-22
+# there was no database backup either. See queries.write_ter_history.
+#
+# ter_write_log keeps one row per write for good (it is small): what was asked, what the
+# guard measured, what was done. The journals hold the rows themselves and are pruned to
+# the most recent writes; journal_kept says whether a write can still be undone.
+TER_WRITE_JOURNAL_SQL = """
+CREATE TABLE IF NOT EXISTS ter_write_log (
+    write_id BIGSERIAL PRIMARY KEY,
+    written_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    label TEXT,
+    -- 'authoritative' (replace the days the batch spans) or 'merge' (add and correct only).
+    requested_mode TEXT NOT NULL,
+    -- What actually happened: 'authoritative', 'merge' (incl. a downgraded authoritative),
+    -- or 'refused' (nothing written).
+    applied_mode TEXT NOT NULL,
+    schemes INTEGER,
+    incoming_days INTEGER,
+    stored_days INTEGER,
+    added_days INTEGER,
+    changed_days INTEGER,
+    -- Stored days the batch does not repeat: deleted by an authoritative write, kept by a merge.
+    unrepeated_days INTEGER,
+    removed_days INTEGER,
+    max_removed_per_scheme INTEGER,
+    rows_written INTEGER,
+    reason TEXT,
+    journal_kept BOOLEAN NOT NULL DEFAULT true,
+    undone_at TIMESTAMPTZ
+);
+CREATE TABLE IF NOT EXISTS ter_history_journal (
+    write_id BIGINT NOT NULL REFERENCES ter_write_log (write_id) ON DELETE CASCADE,
+    -- 'removed': a row the write deleted. 'inserted': a row the write put in its place.
+    kind TEXT NOT NULL CHECK (kind IN ('removed', 'inserted')),
+    scheme_code BIGINT NOT NULL,
+    ter_date DATE NOT NULL,
+    valid_to DATE,
+    base_expense_ratio_pct DOUBLE PRECISION,
+    brokerage_cost_pct DOUBLE PRECISION,
+    transaction_cost_pct DOUBLE PRECISION,
+    statutory_levies_pct DOUBLE PRECISION,
+    total_ter_pct DOUBLE PRECISION,
+    source_url TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_ter_history_journal_write ON ter_history_journal (write_id, kind);
+-- A scheme's current-TER fields as they were before a write promoted newer ones.
+CREATE TABLE IF NOT EXISTS ter_current_journal (
+    write_id BIGINT NOT NULL REFERENCES ter_write_log (write_id) ON DELETE CASCADE,
+    scheme_code BIGINT NOT NULL,
+    expense_ratio DOUBLE PRECISION,
+    ter_base_expense_ratio DOUBLE PRECISION,
+    ter_brokerage_cost_pct DOUBLE PRECISION,
+    ter_transaction_cost_pct DOUBLE PRECISION,
+    ter_statutory_levies_pct DOUBLE PRECISION,
+    ter_status TEXT,
+    ter_source TEXT,
+    ter_source_url TEXT,
+    ter_as_of_date DATE
+);
+CREATE INDEX IF NOT EXISTS idx_ter_current_journal_write ON ter_current_journal (write_id);
+"""
+
+# Schemes still labelled with an old parser's "Other" although they hold a real reinvestment
+# ISIN of their own: the parser's strongest evidence of IDCW (see amfi_sync's
+# _HISTORY_PROVES_IDCW, which now applies it as history arrives). On 2026-11-23 this was five
+# closed UTI FTIF Series XVII-VI dividend options (126630, 126631, 126634, 126635, 126636);
+# no live scheme matched. A repeated main ISIN or a placeholder is not evidence, so
+# PineBridge's two Bonus options keep "Other".
+OTHER_WITH_REINVESTMENT_ISIN_SQL = r"""
+UPDATE schemes SET option_type = 'IDCW', option_source = 'isin'
+WHERE option_type = 'Other'
+  AND isin_reinvestment ~ '^INF[A-Z0-9]{9}$'
+  AND isin_reinvestment IS DISTINCT FROM isin;
+"""
+
+# The API's backfill checkpoints, "this month / chunk is done" markers for its own TER and NAV
+# backfills. Both histories are Dagster partitions now (app/orchestration/), whose status is
+# the record, so nothing reads or writes this table. On 2026-11-23 it held 101 TER months, all
+# done (registered in Dagster as stored before this ran), and 53 rows of the NAV chunk backfill
+# Dagster replaced on 22 Nov. Bookkeeping only: no NAV, TER or scheme data was in it.
+DROP_SYNC_CHECKPOINT_SQL = """
+DROP TABLE IF EXISTS sync_checkpoint;
+"""
+
+# Unclaimed, bonus and legacy (Retail/Institutional) plans, which are not peers of the fund
+# they belong to (app/plan_variant.py). Labelled here only where the stored name already says
+# so -- 58 unclaimed plans kept AMFI's old full names. The rest learn it from the next file
+# that names them: the history report's full name (the 06:00 NAV-history run) or
+# amfi_sync.backfill_plan_variants for plans that have since closed.
+SCHEME_PLAN_VARIANT_SQL = (
+    "ALTER TABLE schemes ADD COLUMN IF NOT EXISTS plan_variant TEXT;\n"
+    "UPDATE schemes SET plan_variant = CASE\n"
+    + "".join(f"    WHEN scheme_name ~* '{rx}' THEN '{v}'\n" for v, rx in plan_variant.SQL_RULES)
+    + "  END\nWHERE plan_variant IS NULL AND ("
+    + " OR ".join(f"scheme_name ~* '{rx}'" for _, rx in plan_variant.SQL_RULES)
+    + ");\n"
+)
+
+# Unit splits and face-value changes as RECORDS, with nav_history kept exactly as AMFI
+# publishes it. Until now the split normaliser rewrote every NAV before a split in place, so
+# the stored history of every fund that ever split stopped matching AMFI's (23 to 262 funds on
+# any one day, measured 2026-11-24), and a wrong detection multiplied years of real NAVs with
+# no record of the original. Now:
+#   * nav_split_events -- one row per split: the two NAVs either side, the measured ratio,
+#     and whether it is applied. 'review' is a jump that looks like a split but is not clean
+#     enough to apply on its own (a long silence, a segregated portfolio's payout); a person
+#     decides. A decided row is never overwritten by detection.
+#   * nav_split_factors -- per fund, each stretch of dates and the factor that puts its NAVs
+#     on today's unit basis: the product of the ratios of every applied split after it.
+#   * nav_adjusted -- nav_history with that factor applied: what every return is computed
+#     from. raw_nav beside it is AMFI's figure.
+# `ratio` is the measured one (new NAV / previous positive NAV), the convention the
+# normaliser used, so a fund's adjusted series reads exactly as its rewritten one did.
+NAV_SPLIT_EVENTS_SQL = """
+CREATE TABLE IF NOT EXISTS nav_split_events (
+    scheme_code BIGINT NOT NULL,
+    -- The first NAV on the new unit basis.
+    split_date DATE NOT NULL,
+    prev_nav_date DATE NOT NULL,
+    prev_nav DOUBLE PRECISION NOT NULL CHECK (prev_nav > 0),
+    nav DOUBLE PRECISION NOT NULL CHECK (nav > 0),
+    -- nav / prev_nav: what every earlier NAV is multiplied by.
+    ratio DOUBLE PRECISION NOT NULL CHECK (ratio > 0),
+    -- The clean factor (10, 1/100, ...) the ratio matched.
+    nominal_factor DOUBLE PRECISION,
+    status TEXT NOT NULL CHECK (status IN ('applied', 'review', 'rejected')),
+    source TEXT NOT NULL DEFAULT 'auto' CHECK (source IN ('auto', 'manual', 'restore')),
+    reason TEXT,
+    detected_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    decided_at TIMESTAMPTZ,
+    PRIMARY KEY (scheme_code, split_date)
+);
+CREATE OR REPLACE VIEW nav_split_factors AS
+SELECT scheme_code,
+       COALESCE(lag(split_date) OVER (PARTITION BY scheme_code ORDER BY split_date), '-infinity'::date) AS valid_from,
+       split_date AS valid_to,
+       exp(sum(ln(ratio)) OVER (PARTITION BY scheme_code ORDER BY split_date DESC
+                                ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)) AS factor
+FROM nav_split_events
+WHERE status = 'applied';
+CREATE OR REPLACE VIEW nav_adjusted AS
+SELECT n.scheme_code, n.nav_date, n.nav AS raw_nav,
+       CASE WHEN f.factor IS NULL THEN n.nav ELSE n.nav * f.factor END AS nav
+FROM nav_history n
+LEFT JOIN nav_split_factors f
+  ON f.scheme_code = n.scheme_code AND n.nav_date >= f.valid_from AND n.nav_date < f.valid_to;
+"""
+
+# Putting AMFI's own figures back where the old split normaliser rewrote them in place
+# (app/sync/nav_restore.py). AMFI's history is read one day at a time; only rows whose stored
+# NAV differs from AMFI's are staged. Each fund is then restored in one transaction that must
+# leave its split-adjusted series exactly as it read before, or it rolls back and waits for a
+# person. Every value overwritten is kept in nav_restore_log, beside AMFI's, for good.
+NAV_RESTORE_SQL = """
+CREATE TABLE IF NOT EXISTS nav_restore_days (
+    day DATE PRIMARY KEY,
+    status TEXT NOT NULL CHECK (status IN ('done', 'no_data', 'failed')),
+    amfi_rows INTEGER,
+    -- Stored, and different from AMFI's figure: staged.
+    differing INTEGER,
+    -- In AMFI's report, not stored: counted only; filling gaps is the history backfill's job.
+    missing INTEGER,
+    error TEXT,
+    fetched_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS nav_restore_staging (
+    scheme_code BIGINT NOT NULL,
+    nav_date DATE NOT NULL,
+    stored_nav DOUBLE PRECISION,
+    amfi_nav DOUBLE PRECISION NOT NULL,
+    PRIMARY KEY (scheme_code, nav_date)
+);
+CREATE TABLE IF NOT EXISTS nav_restore_schemes (
+    scheme_code BIGINT PRIMARY KEY,
+    status TEXT NOT NULL CHECK (status IN ('ready', 'mismatch', 'applied')),
+    rows_staged INTEGER NOT NULL,
+    -- Differences by kind: a clean split factor (the normaliser's rewrite), a small one
+    -- (AMFI corrected the figure later), anything else.
+    split_scaled INTEGER NOT NULL,
+    corrected INTEGER NOT NULL,
+    other INTEGER NOT NULL,
+    splits_found INTEGER NOT NULL,
+    -- Rows whose split-adjusted NAV would read differently after the restore.
+    mismatches INTEGER NOT NULL,
+    sample JSONB,
+    checked_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    applied_at TIMESTAMPTZ
+);
+CREATE TABLE IF NOT EXISTS nav_restore_log (
+    scheme_code BIGINT NOT NULL,
+    nav_date DATE NOT NULL,
+    stored_nav DOUBLE PRECISION,
+    amfi_nav DOUBLE PRECISION NOT NULL,
+    restored_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (scheme_code, nav_date, restored_at)
+);
+"""
+
+# The Overview's asset-class lines as one stored daily index per class (app/db/asset_class_index.py),
+# rebuilt after each sync: every fund counts from its first month, equal-weighted at the start of
+# each month and chain-linked, so any window is a ratio of two levels. Derived entirely from
+# nav_adjusted; dropping every row loses nothing but the time to rebuild it.
+ASSET_CLASS_INDEX_SQL = """
+CREATE TABLE IF NOT EXISTS asset_class_index (
+    plan_key TEXT NOT NULL,
+    option_key TEXT NOT NULL,
+    asset_class TEXT NOT NULL,
+    nav_date DATE NOT NULL,
+    level DOUBLE PRECISION NOT NULL,
+    -- Funds that published a NAV that day, of the month's basket.
+    funds_priced INTEGER NOT NULL,
+    basket INTEGER NOT NULL,
+    PRIMARY KEY (plan_key, option_key, asset_class, nav_date)
+);
+"""
+
+# The Categories tab's leadership chart: each category's index, built the same way as the asset
+# classes' (app/db/asset_class_index.py), kept at month ends only -- the chart compares whole
+# months, quarters and years. `level` is at the month's last NAV (to date for the current one).
+CATEGORY_INDEX_SQL = """
+CREATE TABLE IF NOT EXISTS category_index_monthly (
+    plan_key TEXT NOT NULL,
+    option_key TEXT NOT NULL,
+    asset_class TEXT NOT NULL,
+    category TEXT NOT NULL,
+    month DATE NOT NULL,
+    level DOUBLE PRECISION NOT NULL,
+    -- Funds in the month's basket.
+    funds INTEGER NOT NULL,
+    PRIMARY KEY (plan_key, option_key, asset_class, category, month)
+);
+"""
+
 MIGRATIONS = [
     ("0001_baseline", BASELINE_SQL),
     ("0002_holdings_core", HOLDINGS_CORE_SQL),
@@ -495,6 +732,14 @@ MIGRATIONS = [
     ("0011_news_articles", NEWS_ARTICLES_SQL),
     ("0012_news_rules_cleanup", NEWS_RULES_CLEANUP_SQL),
     ("0013_sip_scheduled_date", SIP_SCHEDULED_DATE_SQL),
+    ("0014_ter_write_journal", TER_WRITE_JOURNAL_SQL),
+    ("0015_other_to_idcw_by_isin", OTHER_WITH_REINVESTMENT_ISIN_SQL),
+    ("0016_drop_sync_checkpoint", DROP_SYNC_CHECKPOINT_SQL),
+    ("0017_scheme_plan_variant", SCHEME_PLAN_VARIANT_SQL),
+    ("0018_nav_split_events", NAV_SPLIT_EVENTS_SQL),
+    ("0019_nav_restore", NAV_RESTORE_SQL),
+    ("0020_asset_class_index", ASSET_CLASS_INDEX_SQL),
+    ("0021_category_index", CATEGORY_INDEX_SQL),
 ]
 
 
@@ -547,8 +792,21 @@ def run_migrations() -> None:
                 raise
             logger.info("Applied schema migration %s", version)
         con.execute("DROP TABLE IF EXISTS data_quality_snapshot")
+        # Normally the loop has already recorded the head (or nothing was due). Only an old
+        # multi-row table needs collapsing to the single head row -- and that rewrite is one
+        # transaction: this used to run DELETE then INSERT on every start, outside any
+        # transaction, so a crash between the two left the table empty and the next start
+        # re-ran every migration, 0005's rewrite of ter_history included.
         head = MIGRATIONS[-1][0]
-        con.execute("DELETE FROM alembic_version")
-        con.execute("INSERT INTO alembic_version (version_num) VALUES (%s)", (head,))
+        recorded = {r[0] for r in con.execute("SELECT version_num FROM alembic_version").fetchall()}
+        if recorded != {head}:
+            con.begin()
+            try:
+                con.execute("DELETE FROM alembic_version")
+                con.execute("INSERT INTO alembic_version (version_num) VALUES (%s)", (head,))
+                con.commit()
+            except Exception:
+                con.rollback()
+                raise
     finally:
         con.close()

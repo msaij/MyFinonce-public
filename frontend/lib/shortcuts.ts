@@ -23,7 +23,7 @@ export const SHORTCUTS: readonly { key: string; href: string; label: string }[] 
   { key: "c", href: "/?tab=compare", label: "Compare & Simulate" },
   { key: "q", href: "/quant", label: "Quant Analysis" },
   { key: "d", href: "/admin", label: "Data Management" },
-  { key: "k", href: "/calculator", label: "Calculator" },
+  { key: "k", href: "/calculator", label: "Tools" },
   { key: "i", href: "/nse-ipo", label: "NSE IPO" },
 ];
 

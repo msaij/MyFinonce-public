@@ -361,3 +361,46 @@ def test_the_riskometer_needs_no_price_history(client):
     pid = _portfolio(client, [(FUND, "2024-12-30", 10000)])
     body = client.get(f"/api/holdings/portfolios/{pid}/risk").json()
     assert body["riskometer"]["available"] is True and body["riskometer"]["portfolio_level"] == "High"
+
+
+def test_the_risk_record_starts_when_the_book_held_real_money(client):
+    """Rs 1,500 for four months, then Rs 10 lakh: a time-weighted series weighs those months
+    like the rest, so the record starts when the book first held 5% of today's value."""
+    pid = _portfolio(client, [(FUND, "2023-01-02", 1500), (FUND, "2023-05-01", 1_000_000)])
+    r = client.get(f"/api/holdings/portfolios/{pid}/risk").json()
+    assert r["basis"] == "realised"
+    assert r["window"]["start"] == "2023-05-01"
+    assert "first held 5% of today's value" in r["basis_note"]
+
+
+def test_the_risk_tabs_return_is_the_performance_tabs_over_the_same_days(client):
+    pid = _portfolio(client, [(FUND, "2023-01-02", 100000)])
+    risk = client.get(f"/api/holdings/portfolios/{pid}/risk").json()
+    s = client.get(f"/api/holdings/portfolios/{pid}/performance").json()["series"]
+    # The Performance line's own first and last points ("Since start" there is annualised
+    # past a year, so it is not the figure to compare with a total).
+    assert risk["window"]["start"] == s["dates"][0]
+    assert risk["metrics"]["total_return_pct"] == pytest.approx((s["twr_index"][-1] / s["twr_index"][0] - 1) * 100, abs=1e-3)
+
+
+def test_a_liquid_portfolios_factors_use_the_series_the_stress_test_uses(client):
+    """A daily-NAV liquid book has 60+ days of its own (weekends count) well before it has 60
+    days in common with the factor proxies (business days only): the Factors tab said "not
+    enough history" while the stress test beside it ran the factor what-if on today's mix."""
+    _seed_daily_liquid()
+    pid = _portfolio(client, [(DAILY, "2024-10-20", 100000)])
+    f = client.get(f"/api/holdings/portfolios/{pid}/factors").json()
+    assert f["basis"] == "current_mix" and not f.get("unavailable")
+    assert "the same series the stress test" in f["basis_note"]
+    s = client.get(f"/api/holdings/portfolios/{pid}/stress").json()
+    assert s["parametric"]["available"]
+
+
+def test_monte_carlo_hurdles_are_a_year_compounded_over_the_horizon():
+    from app import quant_analytics
+    # ~9.6% a year, almost no volatility, five years: beats 6% a year, never 12% a year.
+    rets = np.random.default_rng(3).normal(0.00025, 0.000001, 2000)
+    mc = quant_analytics.run_monte_carlo_simulation(100.0, rets, n_simulations=500, n_days=5 * 365,
+                                                    initial_capital=100000.0, obs_per_year=365.0)
+    assert mc["prob_beat_inflation_pct"] == 100.0
+    assert mc["prob_beat_12pct"] == 0.0

@@ -8,7 +8,7 @@ from app.db import fund_list
 from app.db import queries as db
 from app.schemas.overview import OverviewStats, PulseKpis
 from app.services import leaders as leaders_service
-from app.services import market
+from app.services import market, warm
 
 router = APIRouter(prefix="/api/overview", tags=["overview"])
 
@@ -16,12 +16,16 @@ router = APIRouter(prefix="/api/overview", tags=["overview"])
 @router.get("/stats", response_model=OverviewStats)
 def stats(plan_type: str = "All Plans", option_type: str = "All Options") -> OverviewStats:
     s = db.get_market_overview_stats(plan_type=params.plan_type(plan_type), option_type=params.option_type(option_type))
+    # The pages label trailing returns "as of" this date. Most funds' returns are as of the
+    # market date, not the weekend NAV a liquid fund published in advance (db/freshness.py).
+    market_date = db.get_database_stats().get("market_date")
+    max_date = min(s["max_date"], market_date) if s["max_date"] and market_date else s["max_date"]
     return OverviewStats(
         total_schemes=s["total_schemes"],
         active_schemes=s["active_schemes"],
         total_amcs=s["total_amcs"],
         min_date=s["min_date"],
-        max_date=s["max_date"],
+        max_date=max_date,
         returns_pool=s["returns_pool"],
         idcw_excluded=s["idcw_excluded"],
         asset_classes=s["asset_classes"],
@@ -82,9 +86,19 @@ def macro_trend(
     plan_type: str = "All Plans",
     option_type: str = "All Options",
 ) -> list[dict]:
-    df = db.get_macro_asset_class_trend(params.window_date(start_date, "start_date"), params.window_date(end_date, "end_date"),
-                                        plan_type=params.plan_type(plan_type), option_type=params.option_type(option_type))
-    return df_to_records(df)
+    start, end = params.window_date(start_date, "start_date"), params.window_date(end_date, "end_date")
+    plan, option = params.plan_type(plan_type), params.option_type(option_type)
+    warm.note("macro_trend", start, end, plan, option)
+    return df_to_records(_macro_trend(start, end, plan, option))
+
+
+def _macro_trend(start: datetime.date, end: datetime.date, plan: str, option: str):
+    # Keyword arguments, as the route has always passed them: services.warm warms this same
+    # call, and a positional call would make a different cache key.
+    return db.get_macro_asset_class_trend(start, end, plan_type=plan, option_type=option)
+
+
+warm.register("macro_trend", _macro_trend)
 
 
 @router.get("/all-funds")

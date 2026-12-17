@@ -9,6 +9,7 @@
   .\scripts\dev.ps1 test tests/test_holdings_planning.py   # some backend tests
   .\scripts\dev.ps1 backup          # save a dated copy of the holdings ledger
   .\scripts\dev.ps1 db-role         # apply the passwords in .env (after a change, or to rotate)
+  .\scripts\dev.ps1 dagster         # build and (re)start the Dagster containers
 
 .DESCRIPTION
   frontend       docker compose up --build. The image cannot build unless the type-check,
@@ -32,10 +33,17 @@
                  and hands the app role its tables (scripts/postgres-init/10-app-role.sh).
                  Recreates the postgres and backend containers so they read the new values;
                  the data volume is kept. Same sync guard as `backend`.
+  dagster        Builds the Dagster image (backend/Dockerfile.dagster, code baked in), creates or
+                 updates Dagster's database and login (dagster-db-init), and recreates the code
+                 server, the daemon and the UI on http://localhost:3001 on the new image, then
+                 makes sure each run pool has its limit. Needs Postgres running. No sync
+                 guard: a run already going keeps its own container and the code it started
+                 with, so updating Dagster never interrupts one. Needs DAGSTER_DB_PASSWORD in
+                 .env. Touches nothing else in the stack.
 #>
 param(
   [Parameter(Position = 0, Mandatory = $true)]
-  [ValidateSet("frontend", "backend", "backend-image", "check", "test", "backup", "db-role")]
+  [ValidateSet("frontend", "backend", "backend-image", "check", "test", "backup", "db-role", "dagster")]
   [string]$Command,
   [switch]$Force,
   [Parameter(ValueFromRemainingArguments = $true)]
@@ -91,7 +99,7 @@ function Wait-Until([scriptblock]$ready, [string]$what, [int]$timeoutSec = 120) 
 }
 
 function Test-BackendHealthy {
-  try { (Invoke-RestMethod -TimeoutSec 3 http://127.0.0.1:8000/api/health).status -eq "ok" } catch { $false }
+  try { (Invoke-RestMethod -TimeoutSec 3 http://127.0.0.1:8000/api/health/live).status -eq "ok" } catch { $false }
 }
 
 function Remove-StaleImages {
@@ -158,6 +166,45 @@ switch ($Command) {
     Invoke-Native { docker compose up -d --no-deps backend } "Backend start"
     Wait-Until { Test-BackendHealthy } "backend"
     Done "API healthy on http://localhost:8000" $sw
+  }
+  "dagster" {
+    $envFile = Join-Path $root ".env"
+    if (-not (Test-Path $envFile)) { throw "No .env beside docker-compose.yml. Copy .env.example to .env and fill it in first." }
+    # Read for presence only; the value is never printed.
+    if (-not (Select-String -Path $envFile -Pattern '^\s*DAGSTER_DB_PASSWORD\s*=\s*\S' -Quiet)) {
+      throw "DAGSTER_DB_PASSWORD is not set in .env. Add it (see .env.example) with a long random value, then run this again."
+    }
+    # Dagster runs on the app's Postgres; this never starts or recreates it (--no-deps below).
+    if ((docker inspect -f "{{.State.Health.Status}}" mf_postgres 2>$null) -ne "healthy") {
+      throw "Postgres (mf_postgres) is not running and healthy. Start the stack first: docker compose up -d"
+    }
+    Step "Building the Dagster image"
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    Invoke-Native { docker compose --profile dagster build dagster-code } "Dagster build"
+    Done "Built" $sw
+    Step "Creating or updating Dagster's database and login"
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    Invoke-Native { docker compose --profile dagster run --rm --no-deps dagster-db-init } "Dagster database setup"
+    Done "Ready" $sw
+    Step "Starting the Dagster containers on the new image"
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    # Always recreated: a plain `up` left them on the previous image after a rebuild (seen on
+    # the first deploy, 2026-11-22). --no-deps: only these three, never postgres or the API.
+    # A run in progress has its own container, with the code it started with, and carries on.
+    # The code server first, and healthy, so the daemon and UI start against loaded jobs.
+    Invoke-Native { docker compose --profile dagster up -d --no-deps --force-recreate dagster-code } "Dagster code server start"
+    Wait-Until { (docker inspect -f "{{.State.Health.Status}}" mf_dagster_code) -eq "healthy" } "dagster-code"
+    Invoke-Native { docker compose --profile dagster up -d --no-deps --force-recreate dagster-daemon dagster-webserver } "Dagster start"
+    Done "Started" $sw
+    Step "Waiting for the Dagster UI"
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    Wait-Until { try { (Invoke-WebRequest -TimeoutSec 3 -UseBasicParsing http://127.0.0.1:3001/server_info).StatusCode -eq 200 } catch { $false } } "dagster-webserver"
+    Done "Dagster UI on http://localhost:3001" $sw
+    # Each pool's limit stored before any run can queue on it; one already set (or changed in
+    # the UI) is kept. See backend/app/orchestration/pools.py for why.
+    Step "Checking the run pools"
+    Invoke-Native { docker exec mf_dagster_daemon python -m app.orchestration.pools } "Pool limits"
+    Remove-StaleImages
   }
   "check" {
     Step "Frontend: type-check, lint, unit tests"

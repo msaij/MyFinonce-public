@@ -27,11 +27,19 @@ ENV NEXT_TELEMETRY_DISABLED=1
 COPY .npmrc package.json package-lock.json ./
 RUN --mount=type=cache,target=/root/.npm npm ci
 
-# What the server needs at runtime: no compiler, linter or test runner.
+# What the server needs at runtime: no compiler, linter or test runner. Two more things
+# were in this layer for nothing, 430 of its 648 MB (measured 2026-11-23):
+#   --omit=peer  react-plotly.js names the full plotly.js as a peer, so npm installed it
+#                with mapbox-gl, maplibre-gl and 238 more packages (~180 MB). The app
+#                imports plotly.js-cartesian-dist-min instead, and only in the browser.
+#   @next/swc-*  Next's compiler (276 MB, two copies: the musl one Alpine could run and a
+#                glibc one it never could). Only `next build` compiles; `next start` serves
+#                what the build stage already compiled.
 FROM node:20-alpine AS prod-deps
 WORKDIR /app
 COPY .npmrc package.json package-lock.json ./
-RUN --mount=type=cache,target=/root/.npm npm ci --omit=dev
+RUN --mount=type=cache,target=/root/.npm npm ci --omit=dev --omit=peer \
+    && rm -rf node_modules/@next/swc-*
 
 FROM deps AS check
 COPY . .
@@ -52,12 +60,6 @@ ENV NODE_ENV=production
 # build and falls back to next.config.js's localhost default, which inside this container
 # is the container itself. (Every /api/* call 500'd the one time this was runtime-only.)
 ENV BACKEND_URL=http://backend:8000
-# Read IN THE BROWSER (NEXT_PUBLIC_* is inlined into the client bundle here), so it is the
-# host-mapped port, not the Docker-internal name. Used only by the admin Activity Log's SSE
-# stream, to bypass the Next server's gzip of proxied /api/* responses -- gzip buffers
-# small events until it has enough data, so EventSource through :3000 received nothing.
-# The backend's CORS already allows http://localhost:3000.
-ENV NEXT_PUBLIC_BACKEND_ORIGIN=http://localhost:8000
 # The `check` stage has already type-checked and linted this exact source.
 ENV NEXT_SKIP_CHECKS=1
 RUN --mount=type=cache,target=/app/.next/cache,id=mf-frontend-build npm run build

@@ -10,7 +10,7 @@ ENABLE_SYNC_DAEMON defaulted to False through Phase 8 of the migration --
 not because of any cross-process contention (this backend has always been
 the only writer of its own database) but for a different, practical reason
 found the hard way: the daemon's startup catch-up
-(amfi_sync.check_and_catchup_sync(), possibly a real, long-running
+(app.sync.scheduler.catch_up(), possibly a real, long-running
 historical backfill against the live AMFI servers) runs unconditionally on
 every app startup -- actively disruptive during iterative development,
 where the container gets rebuilt many times an hour: it made the whole
@@ -45,6 +45,22 @@ class Settings(BaseSettings):
     amfi_daily_url: str = "https://portal.amfiindia.com/spages/NAVAll.txt"
     enable_sync_daemon: bool = True
     enable_news_daemon: bool = True
+    # The API's watcher for data changed by another process (a Dagster run): it clears the
+    # API's caches when it sees one (db/connection.py, "Data version"). Off only in tests.
+    enable_data_version_watcher: bool = True
+    # Automatic holdings ledger backups (services/holdings_autobackup.py): the folder as the
+    # backend sees it (compose bind-mounts HOLDINGS_BACKUP_DIR from the host there), the same
+    # folder as the owner sees it (shown on the Holdings page), how often a change is looked
+    # for, and how many copies are kept. Off only in tests.
+    enable_holdings_autobackup: bool = True
+    holdings_backup_dir: str = "/holdings-backups"
+    holdings_backup_host_dir: str = ""
+    holdings_backup_every_s: int = 120
+    holdings_backup_keep: int = 60
+    # Dagster (app/services/dagster.py): its GraphQL API as the API reaches it inside Docker,
+    # and its UI as the browser reaches it, for Data Management's links.
+    dagster_graphql_url: str = "http://dagster-webserver:3000/graphql"
+    dagster_ui_url: str = "http://localhost:3001"
     amfi_ssl_insecure: bool = False
     admin_token_optional: bool = False
     admin_token: str = ""

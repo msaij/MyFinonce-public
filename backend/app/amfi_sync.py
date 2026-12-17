@@ -1,4 +1,5 @@
 import datetime
+import hashlib
 import json
 import logging
 import math
@@ -6,16 +7,17 @@ import re
 import threading
 import time
 from collections import Counter
-from typing import Tuple, Optional, List, Dict, Any
+from typing import Tuple, Optional, List, Dict, Any, Callable
 
 import pandas as pd
 
 from app.amfi_client import AmfiClient
-from app.amfi_ter_client import AmfiTerClient, TER_PORTAL_PAGE_URL
-from app.core.config import settings
+from app.amfi_ter_client import AmfiTerClient, TER_PORTAL_PAGE_URL, canonical_row
 from app.db import bulk
 from app.db import queries as db
 from app import costs_data
+from app.sync import staleness
+from app.sync.nav_history import DayFetchFailed, fetch_day
 
 logger = logging.getLogger("amfi_sync")
 logger.setLevel(logging.INFO)
@@ -30,6 +32,7 @@ SCHEME_COLUMNS = [
     "scheme_code", "scheme_name", "fund_house", "category", "plan_type",
     "plan_source", "option_type", "option_source", "isin", "isin_reinvestment",
     "expense_ratio", "ter_status", "ter_source", "ter_source_url", "ter_as_of_date",
+    "plan_variant",
 ]
 
 # How an existing scheme row is reconciled with a freshly-downloaded one. Two
@@ -48,6 +51,14 @@ TER_INCOMPLETE_FRACTION = 0.10
 #: Through this day of a month, the daily TER sync fetches the previous month as well, so
 #: the old month's last disclosures are not lost once the new month has rows.
 TER_PREVIOUS_MONTH_DAYS = 3
+#: Whether a complete TER fetch may *replace* the days it spans (deleting stored days it
+#: does not repeat) rather than merge into them. Off since 2026-11-22, while the whole-month
+#: export is new: a merge adds and corrects but cannot delete, so no download -- however
+#: wrong -- can remove stored history. Every write still measures what a replace would have
+#: deleted (ter_write_log.unrepeated_days); turn this back on once two weeks of nightly
+#: writes show that number at or near zero. The write guard (queries.write_ter_history)
+#: applies either way.
+TER_AUTHORITATIVE_WRITES = False
 
 SCHEME_UPDATE = {
     "scheme_name": "excluded.scheme_name",
@@ -76,6 +87,10 @@ SCHEME_UPDATE = {
     # through SCHEME_UPDATE_REINVESTMENT_REPORTED instead, where NULL means "AMFI says
     # none" and clears the value -- see _merge_amfi_payload.
     "isin_reinvestment": "COALESCE(excluded.isin_reinvestment, schemes.isin_reinvestment)",
+    # Set by any row that names the variant, never cleared by one that does not: the daily
+    # file's base name and bare "Growth" option are silence, not "an ordinary plan"
+    # (app/plan_variant.py).
+    "plan_variant": "COALESCE(excluded.plan_variant, schemes.plan_variant)",
     "expense_ratio": "CASE WHEN schemes.ter_status = 'official'"
                      " THEN schemes.expense_ratio ELSE excluded.expense_ratio END",
     "ter_status": "CASE WHEN schemes.ter_status = 'official'"
@@ -98,6 +113,51 @@ SCHEME_UPDATE = {
 # brand-new scheme gets INSERTed with, so a sentinel string would land in fresh rows. Routing
 # each row through the rule its file earned keeps the stored value to NULL-or-a-real-ISIN on
 # both the insert and the update path, with no change to db/bulk.py.
+def _stored_first(column: str) -> str:
+    return (f"CASE WHEN schemes.{column} IS NOT NULL AND schemes.{column}::text <> ''"
+            f" THEN schemes.{column} ELSE excluded.{column} END")
+
+
+# For AMFI's *history* report (backfills, missed-day fills): what it says about a scheme is
+# as old as the range it covers, so it may introduce a scheme and fill a blank, but never
+# overwrite what is stored. With SCHEME_UPDATE, a 2010 window rewrote today's name, plan,
+# ISIN and SEBI category with 2010's ("Open Ended Schemes ( Income )"): live schemes were
+# put back by the next daily file, closed ones kept whichever old name came last, and the
+# 22 Nov audit's two errors were names rewritten that evening. A source travels with its
+# value, so it is filled only together with it; the TER fields move as one set.
+#
+# One exception to "never overwrite": a stored option of "Other" (an old parser's "could not
+# tell") becomes IDCW when the report carries a real reinvestment ISIN of the scheme's own --
+# the same evidence the parser itself ranks above every other (amfi_client). The 23 Nov
+# backfill filled such ISINs in for five closed UTI FTIF dividend options and left them
+# "Other", which the data audit then rightly called errors. Only a well-formed ISIN that
+# differs from the scheme's main one counts: AMFI's old files put "Redeemed" or "NA" in the
+# column, or repeat the main ISIN there (PineBridge's Bonus options), and neither is a
+# registrar issuing a reinvestment ISIN.
+_HISTORY_PROVES_IDCW = (
+    "schemes.option_type = 'Other'"
+    " AND excluded.isin_reinvestment ~ '^INF[A-Z0-9]{9}$'"
+    " AND excluded.isin_reinvestment IS DISTINCT FROM excluded.isin"
+)
+SCHEME_UPDATE_HISTORICAL = {
+    "scheme_name": _stored_first("scheme_name"),
+    "fund_house": _stored_first("fund_house"),
+    "category": _stored_first("category"),
+    "plan_type": "COALESCE(schemes.plan_type, excluded.plan_type)",
+    "option_type": f"CASE WHEN {_HISTORY_PROVES_IDCW} THEN 'IDCW'"
+                   " ELSE COALESCE(schemes.option_type, excluded.option_type) END",
+    "plan_source": "CASE WHEN schemes.plan_type IS NULL THEN excluded.plan_source ELSE schemes.plan_source END",
+    "option_source": f"CASE WHEN {_HISTORY_PROVES_IDCW} THEN 'isin'"
+                     " WHEN schemes.option_type IS NULL THEN excluded.option_source ELSE schemes.option_source END",
+    "isin": _stored_first("isin"),
+    "isin_reinvestment": "COALESCE(schemes.isin_reinvestment, excluded.isin_reinvestment)",
+    # The history report carries the full name, so it is where most variants are learned.
+    "plan_variant": "COALESCE(schemes.plan_variant, excluded.plan_variant)",
+    **{col: f"CASE WHEN schemes.ter_status IS NOT NULL THEN schemes.{col} ELSE excluded.{col} END"
+       for col in ("expense_ratio", "ter_status", "ter_source", "ter_source_url", "ter_as_of_date")},
+}
+
+
 SCHEME_UPDATE_REINVESTMENT_REPORTED = {
     **SCHEME_UPDATE,
     "isin_reinvestment": "excluded.isin_reinvestment",
@@ -119,6 +179,7 @@ def _scheme_rows(schemes_dict: Dict[int, dict]) -> List[tuple]:
             specs.get("expense_ratio"), specs.get("ter_status"),
             specs.get("ter_source"), specs.get("ter_source_url"),
             specs.get("ter_as_of_date"),
+            s.get("plan_variant"),
         ))
     return rows
 
@@ -176,9 +237,11 @@ def _merge_amfi_payload(
     con = db.get_connection()
     try:
         sch_written = 0
+        # History never overwrites what is stored about a scheme (SCHEME_UPDATE_HISTORICAL).
         for group, rules, group_label in (
-            (unreported, SCHEME_UPDATE, "schemes"),
-            (reported, SCHEME_UPDATE_REINVESTMENT_REPORTED, "schemes (reinvestment column reported)"),
+            (unreported, SCHEME_UPDATE_HISTORICAL if historical else SCHEME_UPDATE, "schemes"),
+            (reported, SCHEME_UPDATE_HISTORICAL if historical else SCHEME_UPDATE_REINVESTMENT_REPORTED,
+             "schemes (reinvestment column reported)"),
         ):
             if not group:
                 continue
@@ -264,7 +327,8 @@ _TER_SYNC_HISTORY: Dict[str, Any] = {
     "total_failures": 0,
 }
 
-#: The trigger the TER backfill passes; its months stay out of the TER sync health record.
+#: The trigger TER-history months pass (app/orchestration/ter_history.py): they stay out of
+#: the TER sync health record, which is about the current month.
 TER_BACKFILL_TRIGGER = "backfill"
 #: Serializes fetches against AMFI's TER portal across every caller (see _sync_official_ter_impl).
 _TER_PORTAL_LOCK = threading.Lock()
@@ -286,6 +350,80 @@ def _ter_prefix_for(our_row: Any) -> Optional[str]:
     if "regular" in raw_plan or "regular" in raw_name:
         return "r_"
     return None
+
+
+def _full_scheme_name(name: Any) -> str:
+    """A scheme name with only case and punctuation set aside -- unlike
+    costs_data.normalize_scheme_name, it keeps "Growth", "IDCW" and the plan words."""
+    return " ".join(re.sub(r"[^a-z0-9]+", " ", str(name or "").lower()).split())
+
+
+def _ter_keys_for_our_schemes(our_matches: pd.DataFrame, keys: List[str],
+                              key_name: Dict[str, str]) -> Optional[Dict[int, List[str]]]:
+    """Which of AMFI's codes each of our schemes sharing one normalized name reads.
+
+    One code: every one of them reads it. Several: each scheme is tied to the one code whose
+    latest name is exactly its own name, case and punctuation aside -- SBI publishes its
+    Growth and IDCW liquid ETFs as separate codes named "... - Growth" and "... - IDCW",
+    which the normalized name cannot tell apart. None when any of our schemes cannot be
+    tied to exactly one code that way."""
+    if len(keys) == 1:
+        return {int(r["scheme_code"]): list(keys) for _, r in our_matches.iterrows()}
+    by_full: Dict[str, List[str]] = {}
+    for k in keys:
+        by_full.setdefault(_full_scheme_name(key_name[k]), []).append(k)
+    out: Dict[int, List[str]] = {}
+    for _, r in our_matches.iterrows():
+        hit = by_full.get(_full_scheme_name(r["scheme_name"]))
+        if not hit or len(hit) != 1:
+            return None
+        out[int(r["scheme_code"])] = hit
+    return out
+
+
+def _is_etf(scheme_name: Any) -> bool:
+    """An exchange-traded fund, by its name: one unit class, so no Direct or Regular plan."""
+    return bool(re.search(r"\bETF\b|exchange\s+traded", str(scheme_name or ""), re.I))
+
+
+def _stamp_single_plan(codes: set) -> int:
+    """Records why these ETFs carry the plan they do. AMFI's TER disclosure fills one plan's
+    columns for them, which is what an ETF's single unit class looks like; the app labels such
+    a scheme "Regular" (see _ter_columns_for). Before this, 233 live ETFs counted as plans "of
+    unknown origin" on Data Management. A label is never changed, only an empty one filled,
+    and a source only recorded where none was."""
+    if not codes:
+        return 0
+    with db.WRITE_LOCK:
+        con = db.get_connection()
+        try:
+            stamped = con.execute(
+                "UPDATE schemes SET plan_source = 'single_plan' WHERE scheme_code = ANY(%s)"
+                " AND COALESCE(plan_type, '') <> '' AND plan_source IS NULL", (sorted(codes),)).rowcount or 0
+            filled = con.execute(
+                "UPDATE schemes SET plan_type = 'Regular', plan_source = 'single_plan' WHERE scheme_code = ANY(%s)"
+                " AND COALESCE(plan_type, '') = ''", (sorted(codes),)).rowcount or 0
+        finally:
+            con.close()
+    if stamped or filled:
+        logger.info(f"AMFI TER sync: recorded {stamped + filled} ETF(s) as single-plan "
+                    f"({filled} had no plan label and were given the single-plan convention, Regular).")
+    return stamped + filled
+
+
+def _only_plan_published(date_rows: List[Dict[str, Any]]) -> Optional[str]:
+    """"d_" or "r_" when, on every one of these days, AMFI filled in that plan's figures and
+    left the other plan's at zero; None otherwise."""
+    def filled(row: Dict[str, Any], p: str) -> bool:
+        return any(float(row.get(f"{p}{k}") or 0.0) != 0.0
+                   for k in ("ber", "brokerage", "transaction", "statutory", "ter"))
+    found = set()
+    for row in date_rows:
+        d, r = filled(row, "d_"), filled(row, "r_")
+        if d == r:
+            return None
+        found.add("d_" if d else "r_")
+    return found.pop() if len(found) == 1 else None
 
 
 def _ter_columns_for(row: Dict[str, Any], prefix: str, plans_we_hold: set) -> str:
@@ -349,27 +487,45 @@ def sync_daily_nav(_trigger: str = "manual", refresh_summary: bool = True,
     return success, msg
 
 
-def _repair_recent_splits_and_rebuild(msg: str, since: Optional[datetime.date] = None) -> Tuple[bool, str]:
-    """The standalone NAV sync's tail: the recent window's split repair, then the rebuild.
+def refresh_asset_class_index(since: Optional[datetime.date] = None) -> Dict[str, Any]:
+    """The Overview's stored asset-class index (app/db/asset_class_index.py), from `since`'s
+    month on, or all of it. After the performance table, from the same NAVs. Guarded: the
+    NAVs and the table are stored whatever happens here, and the next sync rebuilds it."""
+    from app.db import asset_class_index
 
-    This path used to rebuild and evaluate the owner's alerts with no split repair at all,
+    try:
+        return {"ok": True, **asset_class_index.rebuild(since=since)}
+    except Exception as e:  # noqa: BLE001
+        logger.exception("Asset-class index rebuild failed")
+        return {"ok": False, "reason": str(e)}
+
+
+def _repair_recent_splits_and_rebuild(msg: str, since: Optional[datetime.date] = None) -> Tuple[bool, str]:
+    """The standalone NAV sync's tail: the recent window's split detection, then the rebuild.
+
+    This path used to rebuild and evaluate the owner's alerts with no split handling at all,
     so an ETF that split that day was valued at a tenth of its price until the 00:05 chain
     ran -- and the drawdown alert it tripped was kept by the monthly dedupe. Only the window,
     never the weekly full-history scan: that one belongs to the nightly chain, and holding
     WRITE_LOCK for up to 15 minutes at 23:30 would stall every other writer.
-    Returns (whether the window is adjusted, the message with any failure appended)."""
+    Returns (whether the window is scanned, the message with any failure appended)."""
     window_start = _now_ist().date() - datetime.timedelta(days=NAV_SPLIT_SCAN_DAYS)
     scan_from = min(since, window_start) if since else window_start
     splits_ok = True
     try:
-        adjusted = db.normalize_nav_splits(since=scan_from)
-        if adjusted:
-            msg += f" Adjusted {adjusted:,} NAVs for unit splits."
+        found = db.record_nav_split_events(since=scan_from)
+        if found["applied"]:
+            msg += f" Recorded {found['applied']} unit split(s)."
+        if found["review"]:
+            msg += f" {found['review']} possible split(s) need a look on Data Management."
     except Exception as e:  # noqa: BLE001 -- the NAVs landed; say what did not
-        logger.exception("Split repair after the NAV sync failed")
+        logger.exception("Split detection after the NAV sync failed")
         splits_ok = False
-        msg += f" Unit-split repair failed ({e}), so holdings alerts were not checked."
+        msg += f" Unit-split detection failed ({e}), so holdings alerts were not checked."
     db.refresh_summary_table()
+    index = refresh_asset_class_index(since=scan_from)
+    if not index["ok"]:
+        msg += f" The asset-class index was not rebuilt ({index['reason']}); the next sync rebuilds it."
     return splits_ok, msg
 
 
@@ -408,6 +564,11 @@ def _sync_daily_nav_impl(refresh_summary: bool = True) -> Tuple[bool, str]:
     if not nav_rows:
         return False, "No valid NAV rows parsed from AMFI daily feed."
 
+    refusal, shortfall = _check_daily_nav_file(nav_rows)
+    if refusal:
+        logger.error(f"Daily NAV file not stored: {refusal}")
+        return False, f"AMFI's daily NAV file was not stored: {refusal}"
+
     # Only the writes hold WRITE_LOCK. The download above used to sit inside it too, so a
     # slow AMFI response stalled every other writer -- a backfill chunk, a manual rebuild --
     # for as long as the download took.
@@ -424,8 +585,69 @@ def _sync_daily_nav_impl(refresh_summary: bool = True) -> Tuple[bool, str]:
             db.refresh_summary_table()
     msg = _daily_nav_message(len(schemes_dict), merge_stats.get("nav_changed", 0),
                              [row[1] for row in nav_rows])
+    if shortfall:
+        # Stored all the same -- the merge only adds and corrects, so a short file cannot
+        # remove anything -- but reported as a failure, so it is visible and fetched again.
+        msg = f"{msg} But the file looks incomplete: {shortfall}"
+        logger.warning(msg)
+        return False, msg
     logger.info(msg)
     return True, msg
+
+
+#: The daily file is refused when more than this share of the schemes it prices (and at
+#: least NAV_IMPLAUSIBLE_FLOOR of them) moved by more than NAV_IMPLAUSIBLE_RATIO either way
+#: against their last stored NAV. A real day moves a handful that far (unit splits, which
+#: the normaliser adjusts afterwards); a file read with its columns misplaced moves nearly
+#: all of them, and the plain overwrite the daily file uses would have stored every one.
+NAV_IMPLAUSIBLE_RATIO = 1.5
+NAV_IMPLAUSIBLE_MAX_FRACTION = 0.02
+NAV_IMPLAUSIBLE_FLOOR = 25
+#: The file lists every scheme with its latest NAV. Fewer than this share of the schemes we
+#: hold priced in the past week means AMFI served part of it.
+NAV_FILE_MIN_COVERAGE = 0.80
+NAV_ACTIVE_WINDOW_DAYS = 7
+
+
+def _check_daily_nav_file(nav_rows: List[tuple]) -> Tuple[Optional[str], Optional[str]]:
+    """(refusal, shortfall) for a parsed daily file, read against what is stored. A refusal
+    means nothing may be written; a shortfall means the file is short but harmless to merge.
+    Both None on an empty database, which has nothing to compare against."""
+    latest = {}
+    for code, date, nav in nav_rows:
+        if code not in latest or date > latest[code][0]:
+            latest[code] = (date, nav)
+    main_date = Counter(d for d, _ in latest.values()).most_common(1)[0][0]
+    window_start = main_date - datetime.timedelta(days=NAV_ACTIVE_WINDOW_DAYS)
+    recent = {code: dn for code, dn in latest.items() if dn[0] >= window_start and dn[1] > 0}
+    con = db.get_connection()
+    try:
+        stored_active = con.execute(
+            "SELECT count(DISTINCT scheme_code) FROM nav_history WHERE nav_date BETWEEN %s AND %s",
+            (window_start, main_date)).fetchone()[0] or 0
+        codes = list(recent)
+        compared = con.execute("""
+            SELECT i.code, i.nav, p.nav
+            FROM unnest(%s::bigint[], %s::date[], %s::float8[]) AS i(code, d, nav)
+            CROSS JOIN LATERAL (
+                SELECT h.nav FROM nav_history h
+                WHERE h.scheme_code = i.code AND h.nav_date <= i.d AND h.nav > 0
+                ORDER BY h.nav_date DESC LIMIT 1) p
+        """, (codes, [recent[c][0] for c in codes], [float(recent[c][1]) for c in codes])).fetchall()
+    finally:
+        con.close()
+    jumps = [(code, new, old) for code, new, old in compared
+             if max(new / old, old / new) > NAV_IMPLAUSIBLE_RATIO]
+    limit = max(NAV_IMPLAUSIBLE_FLOOR, NAV_IMPLAUSIBLE_MAX_FRACTION * len(compared))
+    if len(jumps) > limit:
+        sample = ", ".join(f"{c}: {o:g} -> {n:g}" for c, n, o in jumps[:3])
+        return (f"{len(jumps):,} of the {len(compared):,} schemes it prices moved more than "
+                f"{NAV_IMPLAUSIBLE_RATIO:g}x against their last stored NAV (limit {int(limit):,}; e.g. {sample}). "
+                f"That is a misread or broken file, not a market day, so the stored NAVs were kept."), None
+    if stored_active and len(recent) < NAV_FILE_MIN_COVERAGE * stored_active:
+        return None, (f"it prices {len(recent):,} schemes in the week to {main_date:%d %b %Y}, against "
+                      f"{stored_active:,} stored for that week.")
+    return None, None
 
 
 def _daily_nav_message(schemes_in_file: int, nav_changed: int, nav_dates: List[Any]) -> str:
@@ -447,7 +669,8 @@ def _daily_nav_message(schemes_in_file: int, nav_changed: int, nav_dates: List[A
 
 
 def sync_official_ter(_trigger: str = "manual", months: Optional[List[str]] = None,
-                      stats: Optional[Dict[str, Any]] = None) -> Tuple[bool, str]:
+                      stats: Optional[Dict[str, Any]] = None,
+                      progress: Optional[Callable[[str], None]] = None) -> Tuple[bool, str]:
     """Fetches AMFI's official, dated TER-portal disclosure (SEBI Regulation 66) and promotes
     matched schemes' current TER to 'official' status, run on the same daily cadence as
     sync_daily_nav().
@@ -462,12 +685,14 @@ def sync_official_ter(_trigger: str = "manual", months: Optional[List[str]] = No
     `stats`, when given, is filled in with the row and scheme counts this run produced. The
     backfill needs them for its progress display and its checkpoint ledger, and the counts
     were otherwise reachable only by scraping them back out of the human-readable message.
+
+    `progress`, when given, is told how far the download has got after every page.
     """
     # A historical backfill month is not the current-TER sync: recording it here made the
     # health card report a 2019 month's outcome as the daily sync's, green or red.
     record = _trigger != TER_BACKFILL_TRIGGER
     try:
-        success, msg = _sync_official_ter_impl(months, stats)
+        success, msg = _sync_official_ter_impl(months, stats, progress, trigger=_trigger)
     except Exception as e:
         if record:
             _record_ter_sync_result(False, str(e), _trigger)
@@ -476,9 +701,70 @@ def sync_official_ter(_trigger: str = "manual", months: Optional[List[str]] = No
         _record_ter_sync_result(success, msg, _trigger)
     return success, msg
 
+#: sync_meta key holding the TER probe log, and how many fetches it keeps (two a day, two
+#: months each early in a month: well over a fortnight).
+TER_PROBE_META_KEY = "ter_month_probe"
+TER_PROBE_KEEP = 120
+
+
+class _MonthDigest:
+    """A fingerprint of a month's rows that ignores the order they arrived in (the pages come
+    back in whatever order the parallel fetch finishes): the sum of each row's hash. Kept as
+    it goes, so a ~39,000-row month is never held in memory to be sorted."""
+
+    _MASK = (1 << 160) - 1
+
+    def __init__(self) -> None:
+        self.rows = 0
+        self._sum = 0
+
+    def add(self, raw_row: Any) -> None:
+        # Over what the row says, not how it was spelled: the export and the JSON pages send
+        # the same row as "1.78" and "1.7800", and only the pages carry TER_Year and MF_ID.
+        # (Digests recorded before 2026-11-22 hashed the raw JSON and do not compare.)
+        canonical = canonical_row(raw_row) if isinstance(raw_row, dict) else None
+        line = json.dumps(canonical if canonical is not None else raw_row,
+                          sort_keys=True, default=str).encode("utf-8")
+        self._sum = (self._sum + int.from_bytes(hashlib.sha1(line).digest(), "big")) & self._MASK
+        self.rows += 1
+
+    def hexdigest(self) -> str:
+        return f"{self._sum:040x}"
+
+
+def _ter_probe_entry(client: AmfiTerClient, month: str, digest: _MonthDigest) -> Dict[str, Any]:
+    """One month's fetch as evidence for skipping unchanged months: page 1's metadata beside
+    a fingerprint of everything the month held. The daily sync downloads all ~390 pages of
+    the month each time, 90% of a full refresh; if page 1 alone shows when the contents
+    changed, unchanged months need not be downloaded. Undecided until this log says so."""
+    m = client.month_pages.get(month) or {}
+    return {
+        "at": round(time.time()),
+        "month": month,
+        "meta": client.first_page_meta.get(month),
+        "pages": m.get("total"),
+        "pages_failed": m.get("failed"),
+        "rows": digest.rows,
+        "digest": digest.hexdigest(),
+    }
+
+
+def _record_ter_probe(entries: List[Dict[str, Any]]) -> None:
+    """Appends to the probe log in sync_meta; never fails the sync."""
+    try:
+        raw = db.get_sync_meta_values([TER_PROBE_META_KEY]).get(TER_PROBE_META_KEY)
+        log = json.loads(raw) if raw else []
+        log = (log if isinstance(log, list) else []) + entries
+        db.set_sync_meta_value(TER_PROBE_META_KEY, json.dumps(log[-TER_PROBE_KEEP:], default=str))
+    except Exception:  # noqa: BLE001 -- evidence gathering, not the sync
+        logger.warning("Could not record the TER probe entry", exc_info=True)
+
+
 def _sync_official_ter_impl(months: Optional[List[str]] = None,
-                            stats: Optional[Dict[str, Any]] = None) -> Tuple[bool, str]:
-    client = AmfiTerClient()
+                            stats: Optional[Dict[str, Any]] = None,
+                            progress: Optional[Callable[[str], None]] = None,
+                            trigger: str = "manual") -> Tuple[bool, str]:
+    client = AmfiTerClient(progress=progress)
     recent = AmfiTerClient.recent_months(2)
     if months is None:
         con = db.get_connection()
@@ -509,10 +795,15 @@ def _sync_official_ter_impl(months: Optional[List[str]] = None,
     # 429s. The other waits for the fetch, never for the database work after it.
     parsed_rows: List[Dict[str, Any]] = []
     months_fetched: List[str] = []
+    if progress is not None and _TER_PORTAL_LOCK.locked():
+        progress("waiting for the TER backfill to finish downloading its month")
+    probes: List[Dict[str, Any]] = []
     with _TER_PORTAL_LOCK:
         for month in months_to_try:
             month_count = 0
+            digest = _MonthDigest()
             for raw_row in client.fetch_month(month):
+                digest.add(raw_row)
                 parsed = AmfiTerClient.parse_row(raw_row)
                 if parsed:
                     parsed_rows.append(parsed)
@@ -520,6 +811,8 @@ def _sync_official_ter_impl(months: Optional[List[str]] = None,
             logger.info(f"AMFI TER portal: fetched {month_count:,} valid rows for {month}.")
             if month_count > 0:
                 months_fetched.append(month)
+            if months is None:  # the daily sync's months, not a backfill's
+                probes.append(_ter_probe_entry(client, month, digest))
 
         # Fallback to the previous month only when the current month was fetched cleanly and
         # is simply empty. A current month whose first page never came used to fall back
@@ -535,6 +828,9 @@ def _sync_official_ter_impl(months: Optional[List[str]] = None,
                     parsed_rows.append(parsed)
             if parsed_rows:
                 months_fetched.append(fallback_month)
+
+    if probes:
+        _record_ter_probe(probes)
 
     shortfalls = client.month_shortfalls(TER_INCOMPLETE_FRACTION)
     if not parsed_rows:
@@ -554,11 +850,20 @@ def _sync_official_ter_impl(months: Optional[List[str]] = None,
             key = f"NAME:{norm_name}"
         by_scheme_key.setdefault(key, []).append(row)
 
-    name_to_keys: Dict[str, set] = {}
-    for key, rows in by_scheme_key.items():
-        name = costs_data.normalize_scheme_name(rows[0]["scheme_name"])
+    # A code is filed under the name it carries on its latest day. A fund renamed during the
+    # month carries both, and which row happened to come first used to decide: the export,
+    # sorted by name, always put the old name first, so three Zerodha funds renamed on
+    # 5 Nov 2026 ("Zerodha BSE SENSEX Index Fund" -> "Zerodha CASE BSE SENSEX Index Fund")
+    # stopped matching our schemes, which carry the new name; on the JSON pages it depended
+    # on which page finished first.
+    key_name = {key: max(rows, key=lambda r: (r["ter_date"], r["scheme_name"]))["scheme_name"]
+                for key, rows in by_scheme_key.items()}
+    name_to_keys: Dict[str, List[str]] = {}
+    for key in sorted(by_scheme_key):
+        name = costs_data.normalize_scheme_name(key_name[key])
         if name:
-            name_to_keys.setdefault(name, set()).add(key)
+            name_to_keys.setdefault(name, []).append(key)
+    complete_fetch = not client.failed_pages
 
     # Accept unambiguous names, as well as names where multiple option codes (e.g. Growth & IDCW)
     # report identical/consistent TER disclosures, or historical transitions from name to NSDL code.
@@ -586,10 +891,6 @@ def _sync_official_ter_impl(months: Optional[List[str]] = None,
             if is_consistent:
                 unambiguous_names.add(name)
 
-    ambiguous_count = len(name_to_keys) - len(unambiguous_names)
-    if ambiguous_count:
-        logger.info(f"AMFI TER sync: skipping {ambiguous_count} scheme name(s) with conflicting disclosures on AMFI's portal.")
-
     # 3. Match against our own scheme universe by the same normalized name.
     identity = db.get_scheme_identity_map()
     if identity.empty:
@@ -601,24 +902,56 @@ def _sync_official_ter_impl(months: Optional[List[str]] = None,
     history_rows: List[Dict[str, Any]] = []
     latest_by_scheme: Dict[int, Dict[str, Any]] = {}
     matched_scheme_codes = set()
+    skipped_names: List[str] = []
+    date_rows_for: Dict[Tuple[str, ...], List[Dict[str, Any]]] = {}
+    # ETFs AMFI discloses under one plan only: evidence that their plan label is the single-
+    # plan convention, recorded on the scheme after the write (see _stamp_single_plan).
+    single_plan_codes: set = set()
 
-    for name in unambiguous_names:
+    for name in sorted(name_to_keys):
         our_matches = our_groups.get(name)
         if our_matches is None or our_matches.empty:
             continue
-        merged_by_date = {}
-        for key in name_to_keys[name]:
-            for dr in by_scheme_key[key]:
-                merged_by_date[dr["ter_date"]] = dr
-        date_rows = sorted(merged_by_date.values(), key=lambda r: r["ter_date"])
+        keys = name_to_keys[name]
+        assignment = _ter_keys_for_our_schemes(our_matches, keys, key_name)
+        if assignment is None:
+            # The normalized name hides a real difference (it strips "Growth"/"IDCW"), and
+            # our schemes cannot each be tied to one of AMFI's codes by full name. The codes
+            # are merged only when their figures agree -- and that can only be judged on a
+            # complete fetch. On 2026-11-21 a fetch missing pages hid that SBI's Growth and
+            # IDCW liquid ETFs (0.29% and 0.36%) disagree, and both schemes got a mix.
+            if name not in unambiguous_names or not complete_fetch:
+                skipped_names.append(name)
+                continue
+            assignment = {int(r["scheme_code"]): keys for _, r in our_matches.iterrows()}
         plans_we_hold = {_ter_prefix_for(r) for _, r in our_matches.iterrows()}
 
         for _, our_row in our_matches.iterrows():
+            scheme_code = int(our_row["scheme_code"])
+            own_keys = tuple(assignment[scheme_code])
+            if own_keys not in date_rows_for:
+                merged_by_date = {}
+                for key in own_keys:  # sorted, so agreeing codes merge the same way every run
+                    for dr in by_scheme_key[key]:
+                        merged_by_date[dr["ter_date"]] = dr
+                date_rows_for[own_keys] = sorted(merged_by_date.values(), key=lambda r: r["ter_date"])
+            date_rows = date_rows_for[own_keys]
+
+            only_plan = _only_plan_published(date_rows) if _is_etf(our_row["scheme_name"]) else None
+            if only_plan is not None:
+                single_plan_codes.add(scheme_code)
             prefix = _ter_prefix_for(our_row)
             if prefix is None:
-                continue  # Unrecognized plan type — never guess which column applies.
-
-            scheme_code = int(our_row["scheme_code"])
+                # No plan stated for the scheme. Which column applies is still not a guess for an
+                # ETF -- one unit class, no Direct/Regular -- when AMFI fills only one set, on every
+                # day: Groww Nifty Cements ETF, unlabelled, was left at the 0.0% an old version
+                # stored, and shown as its official TER, while AMFI published 0.89% (Nov 2026) in
+                # its Direct columns. ETFs only: a new fund house publishes zeros for a plan that
+                # has not started yet (JioBlackRock's Regular plans, for months), and an unlabelled
+                # plan of such a fund would be handed the other plan's figure.
+                prefix = only_plan
+                if prefix is None:
+                    continue  # Not an ETF, or both sets filled: never guess which one applies.
             matched_scheme_codes.add(scheme_code)
             for dr in date_rows:
                 p = _ter_columns_for(dr, prefix, plans_we_hold)
@@ -649,39 +982,72 @@ def _sync_official_ter_impl(months: Optional[List[str]] = None,
                     "ter_source": "AMFI Total Expense Ratio Disclosure (Regulation 66, auto-synced)",
                 }
 
+    if skipped_names:
+        logger.info(f"AMFI TER sync: skipping {len(skipped_names)} of our scheme name(s) AMFI publishes under "
+                    f"more than one code with conflicting figures"
+                    + ("" if complete_fetch else ", or that cannot be checked on an incomplete fetch")
+                    + f": {', '.join(skipped_names[:5])}{' ...' if len(skipped_names) > 5 else ''}")
+
     if not history_rows:
         return False, "AMFI TER portal data fetched, but no schemes matched unambiguously by name."
 
     df_history = pd.DataFrame(history_rows).drop_duplicates(subset=["scheme_code", "ter_date"])
     # A month fetched without losing a single page is the portal's complete word on those
-    # days, so it replaces what is stored rather than merging into it. That distinction is
-    # what lets a deliberate re-fetch repair bad data: merging can add days and correct
-    # figures, but it can never delete a day that should never have been there. When pages
-    # did drop, the merge is what keeps the days they failed to re-deliver.
-    complete_fetch = not client.failed_pages
-    n_history = db.upsert_ter_history(df_history, authoritative=complete_fetch)
+    # days, so it may replace what is stored rather than merge into it: that is what lets a
+    # deliberate re-fetch remove a day that should never have been there. When pages did drop,
+    # the merge is what keeps the days they failed to re-deliver. Replacing is held off for
+    # now (TER_AUTHORITATIVE_WRITES), and the write guard checks every write either way.
+    sources = {m: client.month_source.get(m, "pages") for m in dict.fromkeys(list(months_to_try) + months_fetched)}
+    write_label = (f"TER sync ({trigger}): "
+                   + ", ".join(f"{m} via {sources.get(m, 'pages')}" for m in months_fetched))
+    if stats is not None:
+        stats["fetch_sources"] = sources
+        stats["pages_failed"] = len(client.failed_pages)
+        stats["pages_total"] = client.total_pages
+    try:
+        write = db.write_ter_history(df_history, authoritative=complete_fetch and TER_AUTHORITATIVE_WRITES,
+                                     label=write_label)
+    except db.TerWriteRefused as refused:
+        msg = (f"AMFI TER data for {', '.join(months_fetched)} was fetched but not stored: the write was "
+               f"{refused.report['reason']}")
+        logger.error(f"AMFI TER sync: {msg}")
+        if stats is not None:
+            stats["rows_written"] = 0
+            stats["write_mode"] = "refused"
+        return False, msg
+    n_history = write["rows_written"]
 
     df_latest = pd.DataFrame(latest_by_scheme.values())
-    result = db.apply_latest_official_ter(df_latest)
+    result = db.apply_latest_official_ter(df_latest, write_id=write["write_id"])
+    single_plan_stamped = _stamp_single_plan(single_plan_codes)
 
     if stats is not None:
         stats["rows_written"] = n_history
         stats["schemes_matched"] = len(matched_scheme_codes)
         stats["schemes_current_ter_updated"] = result["updated"]
         stats["months_fetched"] = list(months_fetched)
+        stats["write_id"] = write["write_id"]
+        stats["write_mode"] = write["applied_mode"]
 
+    how = "; ".join(
+        f"{m} as one verified download" + (f" ({client.export_notes[m]})" if m in client.export_notes else "")
+        if sources.get(m) == "export" else
+        f"{m} page by page" + (f" (whole-month download not used: {client.export_rejections[m]})"
+                               if m in client.export_rejections else "")
+        for m in months_fetched)
     msg = (
         f"Matched {len(matched_scheme_codes):,} schemes across {len(months_fetched)} month(s) "
         f"({', '.join(months_fetched)}); stored {n_history:,} dated TER records; "
-        f"refreshed current TER for {result['updated']:,} schemes."
+        f"refreshed current TER for {result['updated']:,} schemes. Fetched {how}. "
+        f"Write #{write['write_id']}: {write['changed_days']:,} stored day(s) corrected, "
+        f"{write['added_days']:,} added, {write['removed_days']:,} removed."
     )
+    if write.get("reason"):
+        msg += f" Note: {write['reason']}"
     # A page the portal rate-limited away is missing data, not a clean fetch. Reporting
     # success regardless is how a third of 09-2026 went missing on 2026-09-23 while the
     # health card stayed green. A few dropped pages are noted; a materially incomplete
     # month -- judged month by month -- is reported as a failure so it is fetched again.
-    if stats is not None:
-        stats["pages_failed"] = len(client.failed_pages)
-        stats["pages_total"] = client.total_pages
     if shortfalls:
         msg += " Incomplete: " + "; ".join(s["text"] for s in shortfalls) + "."
         if any(s["blocking"] for s in shortfalls):
@@ -696,17 +1062,21 @@ def _sync_official_ter_impl(months: Optional[List[str]] = None,
 # The daily file only ever carries today, so a NAV AMFI later corrects would otherwise
 # stay wrong forever once stored. This re-reads a trailing window and reconciles it.
 #
-# The hazard it is built around: nav_history is split-normalised IN PLACE. After a 10:1
-# split every earlier stored NAV sits on the new basis, so it legitimately differs from
-# AMFI's raw figure by a clean factor. Writing AMFI's raw value back over such a row
-# re-creates the price jump, and normalize_nav_splits() -- which runs next -- would then
-# rescale everything before it again, silently corrupting rows far outside the window.
-# Hence: only small differences are ever written; large ones are only reported.
+# The hazard it is built around: until 2026-11-24 nav_history was split-normalised IN
+# PLACE, and until a fund is restored from AMFI (app/sync/nav_restore.py) every NAV before
+# its split sits on the new basis, legitimately a clean factor off AMFI's raw figure.
+# Writing AMFI's raw value back over some such rows and not others plants an artificial
+# "split" at the edge, which the split detector would record and nav_adjusted would apply
+# to everything before it. Hence: only small differences are ever written; large ones are
+# only reported. The restore is the one path that writes them, a whole fund at a time.
 
 NAV_RESTATEMENT_WINDOW_DAYS = 30
-#: The window is fetched in pieces this long. A whole 30-day open-ended report is ~24 MB,
-#: and AMFI's server was seen cutting one off mid-body; a week is a few MB.
-NAV_RESTATEMENT_REQUEST_DAYS = 7
+#: One day of every scheme type is ~1-1.5 MB and arrives in a few seconds; past this it is
+#: trickling, and is better retried in the second pass than waited on.
+NAV_RESTATEMENT_PART_DEADLINE_SECONDS = 90.0
+#: Pause before the failed days get their second try. The portal's form page and its cut-off
+#: bodies came back on an immediate retry; they are transient over tens of seconds.
+NAV_RESTATEMENT_RETRY_COOLDOWN_SECONDS = 20.0
 #: A genuine restatement is a small correction. Anything larger is either a split-scaled
 #: row (which must not be touched) or something a person should look at.
 NAV_RESTATEMENT_TOLERANCE = 0.02
@@ -811,25 +1181,29 @@ def restate_recent_navs(dry_run: bool = False, window_days: int = NAV_RESTATEMEN
 
     client = AmfiClient()
     amfi: Dict[Tuple[int, datetime.date], float] = {}
-    failed_ranges: List[str] = []
-    start = from_date
-    while start <= to_date:
-        end = min(to_date, start + datetime.timedelta(days=NAV_RESTATEMENT_REQUEST_DAYS - 1))
-        raw_text = None
-        # One immediate retry: the failure seen live is the server cutting a large body
-        # off mid-transfer, which is transient.
-        for _attempt in range(2):
-            raw_text = client.download_bulk_historical_report(start, end)
-            if raw_text and _looks_like_nav_report(raw_text):
-                break
-            raw_text = None
+    # One request per day, every scheme type at once -- the way NAV history is fetched
+    # everywhere (app/sync/nav_history.py): the smallest report AMFI serves, so the least
+    # likely to be refused. (Until 2026-11-23: a week per scheme type.) A day that fails waits
+    # for a second pass after a cool-down; AMFI's "No data found" (a day nobody published)
+    # simply adds nothing.
+    days = [from_date + datetime.timedelta(days=i) for i in range((to_date - from_date).days + 1)]
+
+    def fetch(day: datetime.date) -> bool:
+        raw_text = client.download_history_day(day, NAV_RESTATEMENT_PART_DEADLINE_SECONDS)
         if raw_text is None:
-            failed_ranges.append(f"{start.isoformat()}..{end.isoformat()}")
-        else:
-            for _meta, rec in client.parse_amfi_nav_lines(raw_text):
-                if start <= rec["nav_date"] <= end and rec["nav"] > 0:
-                    amfi[(rec["scheme_code"], rec["nav_date"])] = rec["nav"]
-        start = end + datetime.timedelta(days=1)
+            return False
+        for _meta, rec in client.parse_amfi_nav_lines(raw_text):
+            if rec["nav_date"] == day and rec["nav"] > 0:
+                amfi[(rec["scheme_code"], rec["nav_date"])] = rec["nav"]
+        return True
+
+    failed_days = [d for d in days if not fetch(d)]
+    if failed_days:
+        logger.info(f"NAV restatement: retrying {len(failed_days)} day(s) after a "
+                    f"{NAV_RESTATEMENT_RETRY_COOLDOWN_SECONDS:g}s cool-down.")
+        time.sleep(NAV_RESTATEMENT_RETRY_COOLDOWN_SECONDS)
+        failed_days = [d for d in failed_days if not fetch(d)]
+    failed_ranges = [d.isoformat() for d in failed_days]
 
     # A sub-range that failed is simply not compared: every verdict below is about a row
     # AMFI did send, so a partial download under-reports but can never mis-correct.
@@ -953,165 +1327,17 @@ def restate_recent_navs(dry_run: bool = False, window_days: int = NAV_RESTATEMEN
             "failed_ranges": failed_ranges, "suspect": suspects[:_RESTATEMENT_SUSPECT_SAMPLE]}
 
 
-# --- SYNC JOBS ----------------------------------------------------------------------------
-#
-# Every sync -- the 00:05 full refresh, the 23:30 NAV pass, the hourly and startup catch-up,
-# and each button on the Data Management page -- runs as a "sync job" through this one
-# tracker. That gives three things the scheduled runs used to lack:
-#
-# * Visibility: what is running, why (its trigger) and which step it is on, for the Data
-#   Management page and the top bar of every fund page. The 00:05 refresh used to call
-#   sync_all() directly, bypassing the state the page watched, so it ran unseen.
-# * One at a time: a job that finds another running does not start. The button used to be
-#   able to start a second full refresh on top of the scheduled one -- safe (writes queue
-#   on WRITE_LOCK) but every step done twice.
-# * Memory across restarts: each kind's last run is kept in sync_meta, where the in-process
-#   sync histories reset with every container start.
-#
-# The two historical backfills keep their own trackers: they are resumable multi-hour
-# jobs with chunk progress, and a catch-up must still be able to run beside one.
-
-SYNC_JOB_KINDS: Dict[str, str] = {
-    "full": "Full refresh",
-    "nav": "NAV sync",
-    "ter": "TER sync",
-    "catchup": "Catch-up",
-}
-_SYNC_JOB_LOCK = threading.Lock()
-#: `step_started_at` is when the current step began, so the page can tell a slow step from a
-#: stuck one ("on this step for 25 min") instead of showing "running" with no sign of either.
-SYNC_JOB_STATE: Dict[str, Any] = {"is_running": False, "kind": None, "trigger": None, "step": "", "started_at": None,
-                                  "step_started_at": None}
-SYNC_JOB_META_PREFIX = "sync_job_last:"
-# A full refresh that failed is retried by the hourly catch-up, but not more often than this:
-# the chain includes a multi-minute TER fetch that should not hammer AMFI's portal.
-FULL_REFRESH_RETRY_SECONDS = 3 * 3600
-# The nightly slot the full refresh belongs to (IST); a refresh older than the latest slot is due.
-FULL_REFRESH_SLOT = datetime.time(0, 5)
-
-
-def _load_last_jobs(strict: bool = False) -> Dict[str, Optional[Dict[str, Any]]]:
-    """Every kind's last run. `strict` raises on a read error instead of reporting "never
-    run" -- catch_up() passes it, so one failed query cannot start a spurious full refresh."""
-    keys = [SYNC_JOB_META_PREFIX + k for k in SYNC_JOB_KINDS]
-    raw = db.get_sync_meta_values(keys, strict=strict)
-    out: Dict[str, Optional[Dict[str, Any]]] = {}
-    for kind in SYNC_JOB_KINDS:
-        value = raw.get(SYNC_JOB_META_PREFIX + kind)
-        try:
-            out[kind] = json.loads(value) if value else None
-        except (TypeError, ValueError):
-            out[kind] = None
-    return out
-
-
-def get_sync_job_status() -> Dict[str, Any]:
-    """The job running now (if any) and the last completed run of each kind."""
-    with _SYNC_JOB_LOCK:
-        current = dict(SYNC_JOB_STATE)
-    current["label"] = SYNC_JOB_KINDS.get(current["kind"]) if current["kind"] else None
-    current["last"] = _load_last_jobs()
-    return current
-
-
-def current_sync_activity() -> Optional[Dict[str, Any]]:
-    """What the top bar says while data is updating: the running job, else None."""
-    with _SYNC_JOB_LOCK:
-        if not SYNC_JOB_STATE["is_running"]:
-            return None
-        s = dict(SYNC_JOB_STATE)
-    return {"kind": s["kind"], "label": SYNC_JOB_KINDS.get(s["kind"]), "trigger": s["trigger"],
-            "step": s["step"], "started_at": s["started_at"], "step_started_at": s.get("step_started_at")}
-
-
-def _claim_sync_job(kind: str, trigger: str) -> Optional[str]:
-    """Marks `kind` as running. Returns None on success, else the label of what is running."""
-    with _SYNC_JOB_LOCK:
-        if SYNC_JOB_STATE["is_running"]:
-            return f"{SYNC_JOB_KINDS.get(SYNC_JOB_STATE['kind'], 'A sync')} ({SYNC_JOB_STATE['trigger']})"
-        now = time.time()
-        SYNC_JOB_STATE.update({"is_running": True, "kind": kind, "trigger": trigger, "step": "Starting",
-                               "step_started_at": now,
-                               "started_at": now})
-    return None
-
-
-def _job_message(kind: str, result: Dict[str, Any]) -> str:
-    if result.get("message"):
-        return str(result["message"])
-    if kind == "full":
-        nav = (result.get("nav") or {}).get("message") or ""
-        ter = (result.get("ter") or {}).get("message") or ""
-        return " | ".join(p for p in (f"NAV: {nav}" if nav else "", f"TER: {ter}" if ter else "") if p)
-    return ""
-
-
-def _execute_sync_job(kind: str, trigger: str, body: Any) -> Dict[str, Any]:
-    """Runs a claimed job, records its outcome durably, and always releases the claim."""
-    started = time.time()
-
-    def step(name: str) -> None:
-        with _SYNC_JOB_LOCK:
-            SYNC_JOB_STATE["step"] = name
-            SYNC_JOB_STATE["step_started_at"] = time.time()
-
+def _run_audit(trigger: str) -> Dict[str, Any]:
+    """The data audit, as a step's result. Last in a job, so it judges the data every page is
+    about to show rather than a half-written state; a failure is recorded, never raised -- a
+    broken check must not make a successful sync read as failed."""
     try:
-        result = body(trigger, step) or {}
-    except Exception as e:  # noqa: BLE001 -- a worker must never die silently or hold the claim
-        logger.exception(f"{SYNC_JOB_KINDS.get(kind, kind)} ({trigger}) failed")
-        result = {"ok": False, "message": str(e)}
-    finished = time.time()
-    record = {
-        "kind": kind, "trigger": trigger, "ok": bool(result.get("ok")), "message": _job_message(kind, result),
-        "started_at": started, "finished_at": finished, "elapsed_seconds": round(finished - started, 1),
-        "result": result,
-    }
-    try:
-        db.set_sync_meta_value(SYNC_JOB_META_PREFIX + kind, json.dumps(record, default=str))
-    except Exception:  # noqa: BLE001 -- losing the record must not lose the run
-        logger.exception("Could not store the sync job record")
-    with _SYNC_JOB_LOCK:
-        SYNC_JOB_STATE.update({"is_running": False, "kind": None, "trigger": None, "step": "", "started_at": None,
-                               "step_started_at": None})
-    return result
-
-
-def run_sync_job(kind: str, trigger: str, body: Any) -> Optional[Dict[str, Any]]:
-    """Runs a job in the calling thread (the scheduler's). None if another job is running --
-    it is skipped, not queued: the running job is doing the same work or more."""
-    busy = _claim_sync_job(kind, trigger)
-    if busy:
-        logger.info(f"{SYNC_JOB_KINDS[kind]} ({trigger}) skipped: {busy} is already running.")
-        return None
-    return _execute_sync_job(kind, trigger, body)
-
-
-def start_sync_job(kind: str, trigger: str = "manual") -> Tuple[bool, Optional[str]]:
-    """Starts a job in a background thread for the page: the full chain takes minutes, which
-    no proxy or browser holds a POST open for. (started, label of the job already running)."""
-    body = _SYNC_JOB_BODIES[kind]
-    busy = _claim_sync_job(kind, trigger)
-    if busy:
-        return False, busy
-    threading.Thread(target=_execute_sync_job, args=(kind, trigger, body),
-                     name=f"AMFI_{kind}_sync", daemon=True).start()
-    return True, None
-
-
-def _full_body(trigger: str, step: Any) -> Dict[str, Any]:
-    return sync_all(_trigger=trigger, progress=step)
-
-
-def _nav_body(trigger: str, step: Any) -> Dict[str, Any]:
-    step("Syncing today's NAVs")
-    ok, msg = sync_daily_nav(_trigger=trigger)
-    return {"ok": ok, "message": msg}
-
-
-def _ter_body(trigger: str, step: Any) -> Dict[str, Any]:
-    step("Syncing official TER")
-    ok, msg = sync_official_ter(_trigger=trigger)
-    return {"ok": ok, "message": msg}
+        from app import data_audit
+        audit = data_audit.run_data_audit(trigger=trigger)
+        return {"ok": True, "run_id": audit.get("run_id"), "summary": audit.get("summary")}
+    except Exception as e:  # noqa: BLE001
+        logger.exception("Post-sync data audit failed")
+        return {"ok": False, "reason": str(e)}
 
 
 def _fill_missing_days(step: Any, current_max: Optional[datetime.date],
@@ -1126,116 +1352,28 @@ def _fill_missing_days(step: Any, current_max: Optional[datetime.date],
     stale again, and only the 30-day re-check would ever come back for it."""
     if not current_max or not expected or (expected - current_max).days <= 1:
         return 0, []
+
+    client = AmfiClient()
     written = 0
     failed: List[str] = []
-    cur_start = current_max
-    while cur_start < expected:
-        cur_end = min(expected, cur_start + datetime.timedelta(days=88))
-        step(f"Filling missing days {cur_start.isoformat()} to {cur_end.isoformat()}")
+    day = current_max
+    # One day at a time, every scheme type at once, with the same checks as the NAV-history
+    # backfill (fetch_day); the expected day itself comes from today's file, after this.
+    while day < expected:
+        step("Filling missing days", f"{day.isoformat()} (to {(expected - datetime.timedelta(days=1)).isoformat()})")
         try:
-            chunk_stats: Dict[str, Any] = {}
-            sch_cnt, nav_cnt = backfill_single_chunk(cur_start, cur_end, stats=chunk_stats)
-            changed = int(chunk_stats.get("nav_changed", 0))
+            fetched = fetch_day(client, day)
+            stats: Dict[str, Any] = {}
+            _, navs = ingest_history_report(fetched.text, label=f"missed day {day}", stats=stats,
+                                            client=client, date_range=(day, day))
+            changed = int(stats.get("nav_changed", 0))
             written += changed
-            logger.info(f"Auto-filled {changed:,} NAV records ({nav_cnt:,} read) across {sch_cnt:,} schemes "
-                        f"for {cur_start} to {cur_end}.")
-        except Exception as e:  # noqa: BLE001 -- the daily sync below still runs
-            logger.error(f"Error during multi-day gap auto-backfill: {e}")
-            failed.append(f"{cur_start.isoformat()}..{cur_end.isoformat()}")
-        cur_start = cur_end + datetime.timedelta(days=1)
+            logger.info(f"Missed day {day}: {navs:,} NAVs read, {changed:,} new or corrected.")
+        except DayFetchFailed as e:  # the daily sync below still runs; the day is reported
+            logger.error(str(e))
+            failed.append(day.isoformat())
+        day += datetime.timedelta(days=1)
     return written, failed
-
-
-def _fill_note(filled: int, failed: List[str]) -> str:
-    note = f" Filled {filled:,} NAVs for missed days." if filled else ""
-    if failed:
-        note += (f" Could not fill {', '.join(failed)}: AMFI's history report failed. "
-                 f"Run the NAV backfill to fill it.")
-    return note
-
-
-def _catchup_body(trigger: str, step: Any) -> Dict[str, Any]:
-    stale, current_max, expected = is_database_stale()
-    filled, failed = _fill_missing_days(step, current_max, expected) if stale else (0, [])
-    step("Syncing today's NAVs")
-    # Days filled from before the recent split window still need their splits found.
-    since = current_max - datetime.timedelta(days=7) if filled and current_max else None
-    ok, msg = sync_daily_nav(_trigger=trigger, split_scan_since=since)
-    return {"ok": ok, "message": msg + _fill_note(filled, failed), "filled": filled, "fill_failed": failed}
-
-
-def _catchup_full_body(trigger: str, step: Any) -> Dict[str, Any]:
-    """A missed nightly refresh: fill missed days first, then the whole chain, so plan
-    identification, TER, the NAV re-check and the audit are not skipped until tomorrow."""
-    stale, current_max, expected = is_database_stale()
-    filled, failed = _fill_missing_days(step, current_max, expected) if stale else (0, [])
-    # Days filled from before the nightly split window still need their splits found.
-    since = current_max - datetime.timedelta(days=7) if filled and current_max else None
-    result = sync_all(_trigger=trigger, progress=step, split_scan_since=since)
-    if filled:
-        result["filled"] = filled
-    if failed:
-        # Not a failed run -- the NAVs, plans and TER landed, and marking it failed would
-        # only re-run the chain, which no longer sees the hole. Recorded so the page says it.
-        result["fill_failed"] = failed
-        if result.get("nav"):
-            result["nav"]["message"] += _fill_note(0, failed)
-    return result
-
-
-_SYNC_JOB_BODIES: Dict[str, Any] = {"full": _full_body, "nav": _nav_body, "ter": _ter_body, "catchup": _catchup_body}
-
-
-def _latest_full_refresh_slot(now_epoch: float, now_ist: datetime.datetime) -> float:
-    """Epoch seconds of the most recent 00:05 IST at or before now."""
-    slot = now_ist.replace(hour=FULL_REFRESH_SLOT.hour, minute=FULL_REFRESH_SLOT.minute, second=0, microsecond=0)
-    if now_ist < slot:
-        slot -= datetime.timedelta(days=1)
-    return now_epoch - (now_ist - slot).total_seconds()
-
-
-def full_refresh_due(last: Optional[Dict[str, Any]], now_epoch: Optional[float] = None,
-                     now_ist: Optional[datetime.datetime] = None) -> bool:
-    """True when no successful full refresh has finished since the latest nightly slot --
-    the machine was off at 00:05, or that run failed. A failed attempt is retried only
-    after FULL_REFRESH_RETRY_SECONDS."""
-    now_epoch = time.time() if now_epoch is None else now_epoch
-    now_ist = _now_ist() if now_ist is None else now_ist
-    slot = _latest_full_refresh_slot(now_epoch, now_ist)
-    if not last or not last.get("finished_at"):
-        return True
-    finished = float(last["finished_at"])
-    if last.get("ok") and finished >= slot:
-        return False
-    if not last.get("ok") and finished >= slot and now_epoch - finished < FULL_REFRESH_RETRY_SECONDS:
-        return False
-    return finished < slot or not last.get("ok")
-
-
-STARTUP_TER_FRESH_SECONDS = 6 * 3600
-
-
-def startup_ter_due(last_jobs: Dict[str, Optional[Dict[str, Any]]], now_epoch: Optional[float] = None) -> bool:
-    """Whether a start should fetch this month's TER: not when a TER sync, or a full refresh
-    (which ends with one), succeeded within STARTUP_TER_FRESH_SECONDS. Fetching it on every
-    start cost ~40s of AMFI downloads per backend restart, and kept the sync job busy -- so
-    the next restart had to wait for it -- with figures fetched hours earlier.
-
-    For a full refresh it is the TER step's own outcome that counts. The run's `ok` is its
-    NAVs', so a night whose TER step failed used to count as fresh, and nothing fetched TER
-    again until the next 00:05."""
-    now_epoch = time.time() if now_epoch is None else now_epoch
-
-    def fetched_ter(job: Optional[Dict[str, Any]], kind: str) -> bool:
-        if not job or not job.get("finished_at"):
-            return False
-        if now_epoch - float(job["finished_at"]) >= STARTUP_TER_FRESH_SECONDS:
-            return False
-        if kind == "full":
-            return bool(((job.get("result") or {}).get("ter") or {}).get("ok"))
-        return bool(job.get("ok"))
-
-    return not any(fetched_ter(last_jobs.get(kind), kind) for kind in ("ter", "full"))
 
 
 #: How far back the nightly split scan looks: the restatement window (whose gap fills can
@@ -1248,12 +1386,13 @@ NAV_SPLIT_FULL_SCAN_EVERY_SECONDS = 7 * 86400
 NAV_SPLIT_FULL_SCAN_META_KEY = "nav_split_full_scan_at"
 
 
-def normalize_splits(since: Optional[datetime.date] = None, full: bool = False) -> Dict[str, Any]:
-    """The split normaliser, scoped: all history when `full` or when the last full scan is
-    over a week old, otherwise NAVs from the trailing NAV_SPLIT_SCAN_DAYS (or from `since`,
-    if that is earlier -- a catch-up that filled older missed days passes it).
+def record_splits(since: Optional[datetime.date] = None, full: bool = False) -> Dict[str, Any]:
+    """Split detection, scoped: all history when `full` or when the last full scan is over
+    a week old, otherwise NAVs from the trailing NAV_SPLIT_SCAN_DAYS (or from `since`, if
+    that is earlier -- a catch-up that filled older missed days passes it). Records events
+    in nav_split_events (db.record_nav_split_events); never writes a NAV.
 
-    `recent_ok` in the result says whether the recent window is adjusted, which is what
+    `recent_ok` in the result says whether the recent window is scanned, which is what
     anything judging today's prices (the holdings alerts) needs; `ok` also covers the full
     scan. A read error on the schedule raises rather than reading as "never scanned" --
     which would start a 15-minute full scan on the strength of a failed query."""
@@ -1269,40 +1408,40 @@ def normalize_splits(since: Optional[datetime.date] = None, full: bool = False) 
     scan_from = min(since, window_start) if since else window_start
     if full:
         try:
-            adjusted = db.normalize_nav_splits()
-        except Exception as e:  # noqa: BLE001 -- the window below must still be adjusted
-            # The full scan used to be all or nothing: when it timed out, no split was
-            # adjusted that night -- not even yesterday's -- and with the meta key still
-            # unwritten the next night tried the same full scan again.
+            found = db.record_nav_split_events()
+        except Exception as e:  # noqa: BLE001 -- the window below must still be scanned
+            # When the full scan fails, the recent window is still scanned, and with the meta
+            # key unwritten the next night tries the full scan again.
             logger.exception("Full-history split scan failed; scanning the recent window instead")
-            adjusted = db.normalize_nav_splits(since=scan_from)
-            return {"ok": False, "recent_ok": True, "rows_adjusted": adjusted,
-                    "scope": f"since {scan_from.isoformat()}",
+            found = db.record_nav_split_events(since=scan_from)
+            return {"ok": False, "recent_ok": True, **found, "scope": f"since {scan_from.isoformat()}",
                     "reason": f"Full-history scan failed ({e}); NAVs since {scan_from.isoformat()} "
-                              f"were scanned instead, {adjusted:,} rows adjusted."}
+                              f"were scanned instead: {found['applied']} split(s) recorded."}
         db.set_sync_meta_value(NAV_SPLIT_FULL_SCAN_META_KEY, str(now))
-        return {"ok": True, "recent_ok": True, "rows_adjusted": adjusted, "scope": "full history"}
-    adjusted = db.normalize_nav_splits(since=scan_from)
-    return {"ok": True, "recent_ok": True, "rows_adjusted": adjusted, "scope": f"since {scan_from.isoformat()}"}
+        return {"ok": True, "recent_ok": True, **found, "scope": "full history"}
+    found = db.record_nav_split_events(since=scan_from)
+    return {"ok": True, "recent_ok": True, **found, "scope": f"since {scan_from.isoformat()}"}
 
 
 def sync_all(_trigger: str = "manual", progress: Optional[Any] = None,
-             split_scan_since: Optional[datetime.date] = None) -> Dict[str, Any]:
+             split_scan_since: Optional[datetime.date] = None, stored_before: bool = False) -> Dict[str, Any]:
     """NAVs, then a re-check of recent NAVs, then split normalisation, then plan/option
-    resolution, then TER, then one summary rebuild.
+    resolution, then one summary rebuild and the audit. TER follows as its own job
+    (run_full_refresh), so the new NAVs reach the pages without waiting on AMFI's TER portal.
 
     The order is a dependency chain, not a preference: the resolution needs today's NAVs to
     compare against AMFI's published Direct/Regular pair, and TER matching reads the plan to
     decide which of the two disclosed expense ratios belongs to a scheme. Running TER first
-    (as the old separate 00:20 job effectively did) hands a Direct plan the Regular figure.
+    (as the old separate 00:20 job effectively did) hands a Direct plan the Regular figure;
+    running it after this chain keeps that order.
 
     Each source keeps its own health history -- they fail independently, and a TER outage
     must not read as "the data is stale", which is what a single merged verdict would imply.
-    A TER or resolution failure therefore never fails the NAV sync that already succeeded."""
+    A resolution failure therefore never fails the NAV sync that already succeeded."""
     started = time.time()
     result: Dict[str, Any] = {"trigger": _trigger, "nav": None, "restatement": None, "splits": None,
-                              "resolve": None, "ter": None}
-    say = progress if callable(progress) else (lambda _name: None)
+                              "resolve": None, "index": None}
+    say = progress if callable(progress) else (lambda _name, _detail="": None)
 
     say("Syncing today's NAVs")
     nav_ok, nav_msg = sync_daily_nav(_trigger=_trigger, refresh_summary=False)
@@ -1324,17 +1463,16 @@ def sync_all(_trigger: str = "manual", progress: Optional[Any] = None,
             result["restatement"] = {"ok": False, "reason": str(e)}
 
         # Before anything reads those NAVs. A fund that redenominates its units (a Rs 1000
-        # liquid fund rebasing to Rs 100, an ETF splitting 10:1) leaves a raw ratio that
-        # every return calculation spanning the date reads as a ~-90% collapse -- DSP Gold
-        # ETF's 10:1 split on 2026-08-28 was being published across the app as the market's
-        # worst performer at -90.6%. The normalizer existed for this and was never wired to
-        # a caller, so 280 such events sat unadjusted.
-        say("Adjusting unit splits")
+        # liquid fund rebasing to Rs 100, an ETF splitting 10:1) leaves a raw ratio that every
+        # return spanning the date would read as a ~-90% collapse -- DSP Gold ETF's 10:1 split
+        # on 2026-08-28 was published across the app as the market's worst performer at
+        # -90.6%. The split is recorded and nav_adjusted applies it; the NAVs stay AMFI's.
+        say("Recording unit splits")
         try:
-            result["splits"] = normalize_splits(since=split_scan_since)
+            result["splits"] = record_splits(since=split_scan_since)
         except Exception as e:  # noqa: BLE001 -- a repair pass must not fail the sync
-            logger.exception("NAV split normalization failed")
-            result["splits"] = {"ok": False, "recent_ok": False, "reason": str(e), "rows_adjusted": 0}
+            logger.exception("NAV split detection failed")
+            result["splits"] = {"ok": False, "recent_ok": False, "reason": str(e), "applied": 0, "review": 0}
 
         say("Identifying Direct/Regular plans")
         try:
@@ -1346,32 +1484,37 @@ def sync_all(_trigger: str = "manual", progress: Optional[Any] = None,
         result["restatement"] = {"ok": False, "reason": "Skipped: NAV sync failed."}
         # Recorded rather than left out, so the page shows the step as skipped instead of
         # dropping it from the list.
-        result["splits"] = {"ok": False, "recent_ok": False, "reason": "Skipped: NAV sync failed.", "rows_adjusted": 0}
+        result["splits"] = {"ok": False, "recent_ok": False, "reason": "Skipped: NAV sync failed.", "applied": 0, "review": 0}
         result["resolve"] = {"ok": False, "reason": "Skipped: NAV sync failed, so there is nothing new to match against.",
                              "resolved": 0, "plan_changed": 0, "option_changed": 0}
 
-    say("Syncing official TER")
-    try:
-        ter_ok, ter_msg = sync_official_ter(_trigger=_trigger)
-    except Exception as e:  # noqa: BLE001 -- see above; sync_official_ter re-raises after recording
-        ter_ok, ter_msg = False, str(e)
-    result["ter"] = {"ok": ter_ok, "message": ter_msg}
-
-    say("Rebuilding the performance table")
-    # One rebuild, after every writer above, so the pages (which all read summary_table)
-    # show the new NAVs, the corrected plans and the new TERs at the same moment. The TER
-    # sync used to leave this out entirely, so a fresh expense ratio stayed invisible until
-    # some later NAV sync happened to rebuild the table.
-    # Guarded: an exception here used to replace the whole step-by-step record with one
-    # error line and mark the run failed, so the chain -- TER fetch included -- ran again
-    # three hours later although every step had landed.
-    try:
-        db.refresh_summary_table()
-        rebuilt = True
-    except Exception as e:  # noqa: BLE001
-        logger.exception("Summary rebuild after the full refresh failed")
-        result["rebuild"] = {"ok": False, "reason": str(e)}
-        rebuilt = False
+    rebuilt = False
+    # `stored_before`: the caller stored NAVs ahead of this chain (a catch-up's missed days),
+    # which the pages must see even when today's file then fails.
+    if nav_ok or stored_before:
+        say("Rebuilding the performance table")
+        # One rebuild, after every writer above, so the pages (which all read summary_table)
+        # show the new NAVs and the corrected plans at the same moment.
+        # Guarded: an exception here used to replace the whole step-by-step record with one
+        # error line and mark the run failed, so the chain ran again three hours later although
+        # every step had landed.
+        try:
+            db.refresh_summary_table()
+            rebuilt = True
+        except Exception as e:  # noqa: BLE001
+            logger.exception("Summary rebuild after the full refresh failed")
+            result["rebuild"] = {"ok": False, "reason": str(e)}
+    else:
+        # Nothing wrote: the NAV download failed and every step after it was skipped.
+        # Rebuilding anyway cost six minutes of an unchanged table and index (2026-12-05 03:31,
+        # AMFI unreachable just after a wake); the next run that lands NAVs rebuilds both.
+        result["rebuild"] = {"ok": False, "reason": "Skipped: NAV sync failed, so nothing changed."}
+    if rebuilt:
+        say("Rebuilding the asset-class index")
+        # All history, every night (about 3 minutes): anything a day's window would not reach --
+        # a split decided by hand, a relabelled category, history a backfill wrote -- is in the
+        # index by the next morning. The daytime NAV syncs rebuild only their own window.
+        result["index"] = refresh_asset_class_index()
     if nav_ok and rebuilt and (result["splits"] or {}).get("recent_ok"):
         # After the rebuild and the split normalisation, so the owner's alerts judge the
         # prices every page is about to show (see sync_daily_nav). Not when the recent
@@ -1379,23 +1522,16 @@ def sync_all(_trigger: str = "manual", progress: Optional[Any] = None,
         # monthly dedupe would keep that alert on screen.
         _evaluate_holdings_alerts()
 
-    # Last, so it judges the data every page is about to show rather than a half-written
-    # state. The upserts above only ever say "stored what AMFI sent"; this is the step that
-    # asks whether what is stored now contradicts itself. A failure here is recorded, never
-    # raised -- a broken check must not make a successful sync read as failed.
+    # The upserts above only ever say "stored what AMFI sent"; this is the step that asks
+    # whether what is stored now contradicts itself. The TER job that follows audits again
+    # once its figures are in.
     say("Auditing the stored data")
-    try:
-        from app import data_audit
-        audit = data_audit.run_data_audit(trigger=_trigger)
-        result["audit"] = {"ok": True, "run_id": audit.get("run_id"), "summary": audit.get("summary")}
-    except Exception as e:  # noqa: BLE001
-        logger.exception("Post-sync data audit failed")
-        result["audit"] = {"ok": False, "reason": str(e)}
+    result["audit"] = _run_audit(_trigger)
 
     result["elapsed_seconds"] = round(time.time() - started, 1)
     result["ok"] = nav_ok
     logger.info(f"Full refresh ({_trigger}) finished in {result['elapsed_seconds']}s: "
-                f"NAV {'ok' if nav_ok else 'FAILED'}, TER {'ok' if ter_ok else 'FAILED'}.")
+                f"NAV {'ok' if nav_ok else 'FAILED'}.")
     return result
 
 
@@ -1427,9 +1563,8 @@ def verify_sync() -> Dict[str, Any]:
         con.close()
 
     nav_rows, nav_schemes, nav_min, nav_max = nav
-    _, _, expected = is_database_stale()
+    _, _, expected = staleness.is_database_stale()
     lag_days = (expected - nav_max).days if (expected and nav_max) else None
-    progress = get_backfill_progress()
 
     findings: List[Dict[str, str]] = []
     if lag_days and lag_days > 1:
@@ -1452,7 +1587,6 @@ def verify_sync() -> Dict[str, Any]:
         "schemes": {"total": int(schemes_total), "active": int(active),
                     "unknown_plan": int(unknown_plan), "unknown_option": int(unknown_option),
                     "ter_official": int(ter_official)},
-        "backfill": {"completed_chunks": progress["completed_chunks"]},
         "findings": findings,
     }
 
@@ -1586,15 +1720,35 @@ def _fund_snapshot_row(fund: Dict[str, Any], nav_date: Optional[datetime.date], 
     }
 
 
+#: A new fund snapshot smaller than this share of the stored one is not written. The feed
+#: lists ~2,000 open-ended funds and they come and go a few at a time; a picture 10% smaller
+#: overnight is a fetch that lost part of the feed, and replacing the snapshot with it would
+#: drop those funds' AUM and riskometer until the next good night.
+FUND_SNAPSHOT_MIN_KEEP_FRACTION = 0.90
+#: Below this many stored funds there is no "whole day" to compare against (a fresh
+#: database, a test), and a fund leaving the feed is a large share of a handful.
+FUND_SNAPSHOT_GUARD_MIN_STORED = 100
+
+
+class SnapshotRefused(Exception):
+    pass
+
+
 def _write_fund_snapshot(rows: List[Dict[str, Any]]) -> int:
     """Replaces the snapshot with this fetch's picture in one transaction, so a reader never
-    sees half of yesterday and half of today."""
+    sees half of yesterday and half of today. SnapshotRefused, writing nothing, when the new
+    picture is much smaller than the stored one (FUND_SNAPSHOT_MIN_KEEP_FRACTION)."""
     placeholders = ", ".join(["%s"] * len(_SNAPSHOT_COLUMNS))
     with db.WRITE_LOCK:
         con = db.get_connection()
         try:
             con.begin()
             try:
+                stored = con.execute("SELECT count(*) FROM amfi_fund_snapshot").fetchone()[0] or 0
+                if stored >= FUND_SNAPSHOT_GUARD_MIN_STORED and len(rows) < FUND_SNAPSHOT_MIN_KEEP_FRACTION * stored:
+                    raise SnapshotRefused(
+                        f"the new fund snapshot has {len(rows):,} funds against {stored:,} stored, "
+                        f"too few to be a whole day, so the stored one was kept")
                 con.execute("DELETE FROM amfi_fund_snapshot")
                 con.executemany(
                     f"INSERT INTO amfi_fund_snapshot ({', '.join(_SNAPSHOT_COLUMNS)}) VALUES ({placeholders})",
@@ -1616,6 +1770,19 @@ def _write_fund_snapshot(rows: List[Dict[str, Any]]) -> int:
 AMFI_STATED_PLAN_SOURCES = ("amfi", "name")
 
 
+def _snapshot_as_of() -> Optional[datetime.date]:
+    """The date of the stored fund snapshot, or None when there is none (or it cannot be read:
+    this only words a failure message, so it must not raise one of its own)."""
+    try:
+        con = db.get_connection()
+        try:
+            return con.execute("SELECT max(as_of) FROM amfi_fund_snapshot").fetchone()[0]
+        finally:
+            con.close()
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def resolve_plan_options(dry_run: bool = False) -> Dict[str, Any]:
     """Fills in plan (and, where unambiguous, option) for schemes AMFI's NAV file does not
     label. Returns a summary; writes only the schemes whose label actually changes.
@@ -1623,12 +1790,22 @@ def resolve_plan_options(dry_run: bool = False) -> Dict[str, Any]:
     `dry_run=True` computes everything and writes nothing, so a correction set can be
     inspected before it lands -- this rewrites identity fields that the TER matcher and
     every fund label depend on."""
-    from app.amfi_perf_client import AmfiPerfClient, parse_nav_date, to_nav
+    from app.amfi_perf_client import AmfiPerfClient, IncompleteFeed, parse_nav_date, to_nav
 
     client = AmfiPerfClient()
     # Not the feed's own latest date as-is: over a weekend or holiday that date lists a
     # hundred funds, and the snapshot below is replaced whole.
-    _report_date, funds = client.fetch_latest_full()
+    try:
+        _report_date, funds = client.fetch_latest_full()
+    except IncompleteFeed as e:
+        # The portal failed (an outage, a 503), which is not the same as the feed having no
+        # full day: say which, with the error, and that nothing stored was touched.
+        kept = _snapshot_as_of()
+        return {"ok": False,
+                "reason": f"AMFI's fund-performance service did not answer in full: {e}. Nothing was "
+                          f"changed; the stored plan labels"
+                          + (f" and the {kept:%d %b %Y} fund snapshot" if kept else "") + " are kept.",
+                "resolved": 0, "plan_changed": 0, "option_changed": 0}
     if not funds:
         return {"ok": False, "reason": "AMFI fund-performance feed has no full trading day in the last week.",
                 "resolved": 0, "plan_changed": 0, "option_changed": 0}
@@ -1643,7 +1820,7 @@ def resolve_plan_options(dry_run: bool = False) -> Dict[str, Any]:
     try:
         rows = con.execute(
             """SELECT s.scheme_code, s.scheme_name, s.plan_type, s.option_type, n.nav_date, n.nav, s.fund_house,
-                      s.plan_source
+                      s.plan_source, s.option_source
                FROM schemes s JOIN nav_history n ON n.scheme_code = s.scheme_code
                WHERE n.nav_date = ANY(%s)""",
             (sorted(dates),),
@@ -1666,12 +1843,12 @@ def resolve_plan_options(dry_run: bool = False) -> Dict[str, Any]:
     ours: Dict[str, List[dict]] = {}
     # (date, fund house, NAV to 4 dp) -> our fund-name keys priced exactly there that day.
     names_by_nav: Dict[Tuple[datetime.date, str, float], set] = {}
-    for code, name, plan, option, nav_date, nav, house, plan_source in rows:
+    for code, name, plan, option, nav_date, nav, house, plan_source, option_source in rows:
         key = costs_data.normalize_scheme_name(name or "")
         if key:
             ours.setdefault(key, []).append({
                 "scheme_code": int(code), "plan": plan, "option": option, "plan_source": plan_source,
-                "nav_date": nav_date, "nav": round(float(nav), 4),
+                "option_source": option_source, "nav_date": nav_date, "nav": round(float(nav), 4),
             })
             if house:
                 names_by_nav.setdefault((nav_date, house, round(float(nav), 4)), set()).add(key)
@@ -1683,6 +1860,9 @@ def resolve_plan_options(dry_run: bool = False) -> Dict[str, Any]:
     # 00:05 resolution overwrote it again, and every page flipped between the two.
     plan_conflicts: Dict[int, Dict[str, Any]] = {}
     option_updates: Dict[int, str] = {}
+    # Labels the NAVs confirm as they stand, whose source nothing had recorded.
+    plan_confirms: Dict[int, str] = {}
+    option_confirms: Dict[int, str] = {}
     riskometer_updates: Dict[int, Tuple[str, datetime.date]] = {}
     snapshot: Dict[Tuple[str, str], Dict[str, Any]] = {}
     resolved = 0
@@ -1735,11 +1915,36 @@ def resolve_plan_options(dry_run: bool = False) -> Dict[str, Any]:
                                                         "stated_by": c["plan_source"], "navs_say": plan}
                 else:
                     plan_updates[c["scheme_code"]] = plan
+            elif c["plan_source"] is None:
+                # The NAVs agree with a label nothing had recorded a source for. This used to
+                # be written only when the label changed, so a confirmed plan still read as
+                # "origin unknown" on Data Management (417 live plans on 2026-11-22).
+                plan_confirms[c["scheme_code"]] = plan
             # Only ever fills an option in, never overwrites one AMFI stated: an IDCW
             # scheme priced identically to its Growth twin is exactly the case above.
             if not c["option"] or c["option"] == "Other":
                 if nav_counts[c["nav"]] == 1:
                     option_updates[c["scheme_code"]] = "Growth"
+            elif c["option"] == "Growth" and c["option_source"] is None and nav_counts[c["nav"]] == 1:
+                # The same evidence that fills Growth in above, confirming one already there.
+                option_confirms[c["scheme_code"]] = "Growth"
+
+    if (plan_confirms or option_confirms) and not dry_run:
+        with db.WRITE_LOCK:
+            con = db.get_connection()
+            try:
+                # Conditional on the value and the missing source, so a label changed in the
+                # meantime (by the 23:30 sync, say) is never stamped as confirmed.
+                if plan_confirms:
+                    con.executemany("UPDATE schemes SET plan_source = 'nav_match' WHERE scheme_code = %s"
+                                    " AND plan_type = %s AND plan_source IS NULL",
+                                    [(c, p) for c, p in plan_confirms.items()])
+                if option_confirms:
+                    con.executemany("UPDATE schemes SET option_source = 'nav_match' WHERE scheme_code = %s"
+                                    " AND option_type = %s AND option_source IS NULL",
+                                    [(c, o) for c, o in option_confirms.items()])
+            finally:
+                con.close()
 
     if (plan_updates or option_updates) and not dry_run:
         with db.WRITE_LOCK:
@@ -1763,20 +1968,41 @@ def resolve_plan_options(dry_run: bool = False) -> Dict[str, Any]:
         with db.WRITE_LOCK:
             con = db.get_connection()
             try:
-                # Rewrites only a label that actually moved, so a nightly run over ~4,000
-                # unchanged funds leaves their rows (and the WAL) alone.
-                for code, (level, as_of) in riskometer_updates.items():
-                    cur = con.execute(
-                        "UPDATE schemes SET riskometer = %s, riskometer_as_of = %s WHERE scheme_code = %s"
-                        " AND (riskometer IS DISTINCT FROM %s OR riskometer_as_of IS DISTINCT FROM %s)",
-                        (level, as_of, code, level, as_of))
-                    riskometer_changed += cur.rowcount or 0
+                # riskometer_as_of moves every night the feed confirms a label: it is "last
+                # confirmed", which is how Data Management's coverage card counts labels lagging
+                # a week behind. So every matched row is written each night, in ONE statement
+                # (it was ~8,500 single-row UPDATEs inside the write lock). riskometer_changed
+                # counts labels that actually moved: it counted the date refresh too, so the
+                # page reported ~8,500 "riskometers changed" a night when none had.
+                codes = list(riskometer_updates)
+                levels = [riskometer_updates[c][0] for c in codes]
+                dates = [riskometer_updates[c][1] for c in codes]
+                con.begin()
+                riskometer_changed = con.execute(
+                    """SELECT count(*) FROM schemes s
+                       JOIN unnest(%s::bigint[], %s::text[]) AS u(code, level) ON s.scheme_code = u.code
+                       WHERE s.riskometer IS DISTINCT FROM u.level""", (codes, levels)).fetchone()[0]
+                con.execute(
+                    """UPDATE schemes s SET riskometer = u.level, riskometer_as_of = u.as_of
+                       FROM unnest(%s::bigint[], %s::text[], %s::date[]) AS u(code, level, as_of)
+                       WHERE s.scheme_code = u.code
+                         AND (s.riskometer IS DISTINCT FROM u.level OR s.riskometer_as_of IS DISTINCT FROM u.as_of)""",
+                    (codes, levels, dates))
+                con.commit()
+            except Exception:
+                con.rollback()
+                raise
             finally:
                 con.close()
 
     snapshot_written = 0
+    snapshot_refused = None
     if snapshot and not dry_run:
-        snapshot_written = _write_fund_snapshot(list(snapshot.values()))
+        try:
+            snapshot_written = _write_fund_snapshot(list(snapshot.values()))
+        except SnapshotRefused as e:
+            snapshot_refused = str(e)
+            logger.warning(f"Fund snapshot not replaced: {e}")
 
     summary = {
         "ok": True,
@@ -1785,12 +2011,15 @@ def resolve_plan_options(dry_run: bool = False) -> Dict[str, Any]:
         "funds_not_matched": unmatched_funds,
         "snapshot_funds": len(snapshot),
         "snapshot_written": snapshot_written,
+        "snapshot_refused": snapshot_refused,
         "snapshot_with_house": sum(1 for r in snapshot.values() if r["fund_house"]),
         "resolved": resolved,
         "plan_changed": len(plan_updates),
         "plan_conflicts": len(plan_conflicts),
         "sample_plan_conflicts": list(plan_conflicts.values())[:10],
         "option_changed": len(option_updates),
+        "plan_confirmed": len(plan_confirms),
+        "option_confirmed": len(option_confirms),
         "riskometer_found": len(riskometer_updates),
         "riskometer_changed": riskometer_changed,
         "report_dates": sorted(d.isoformat() for d in dates),
@@ -1807,830 +2036,110 @@ def resolve_plan_options(dry_run: bool = False) -> Dict[str, Any]:
     return summary
 
 
-# --- HISTORICAL TER BACKFILL (deeper reach than the daily current-month sync) ---
+# --- NAV HISTORY REPORTS -----------------------------------------------------------------
+#
+# The NAV history since 2006 is fetched by Dagster, one day per partition
+# (app/orchestration/nav_history.py, app/sync/nav_history.py); the catch-up fills missed days
+# the same way. Both store what they fetch through ingest_history_report.
 
-TER_BACKFILL_JOB = "historical_ter_backfill"
+def backfill_plan_variants(days: List[datetime.date], deadline_seconds: float = 90.0) -> Dict[str, Any]:
+    """Labels unclaimed, bonus and legacy plans (app/plan_variant.py) from the full names in
+    AMFI's history report for `days`, filling only schemes with no variant yet. Nothing else
+    is written: no NAV, no name.
 
-TER_BACKFILL_STATE = {
-    "is_running": False,
-    "should_stop": False,
-    "total_months": 0,
-    "current_month_idx": 0,
-    "current_month_str": "",
-    "skipped_months": 0,
-    "records_added": 0,
-    "last_error": None,
-    "started_at": None,
-    "finished_at": None,
-    #: Set when a run ends: "completed" | "stopped" | "failed" | "aborted".
-    "outcome": None,
-    "failed_months": 0,
-    #: Months fetched with a few pages missing: stored, but left for the next run to redo.
-    "partial_months": 0,
-    #: When the run last moved (a month started or finished): lets the page tell slow from stuck.
-    "last_progress_at": None,
-}
-_TER_BACKFILL_LOCK = threading.Lock()
-
-def get_ter_backfill_status() -> dict:
-    with _TER_BACKFILL_LOCK:
-        return dict(TER_BACKFILL_STATE)
-
-def stop_ter_backfill():
-    """Signals a running TER backfill to halt after its in-flight month finishes — mirrors
-    stop_historical_backfill() below. Deliberately unconditional (no is_running guard)."""
-    with _TER_BACKFILL_LOCK:
-        TER_BACKFILL_STATE["should_stop"] = True
-
-def clear_ter_backfill_checkpoints() -> int:
-    """Clears all historical TER backfill checkpoints so the next run reprocesses all months."""
-    con = db.get_connection()
-    try:
-        return bulk.clear_checkpoints(con, TER_BACKFILL_JOB)
-    finally:
-        con.close()
-
-def ter_months_since(start_year: int) -> List[str]:
-    """The months a backfill "since <year>" would actually fetch, newest first.
-
-    Asks the engine rather than arithmetic in the caller: recent_months() counts back from
-    the current month and stops at 2018, because AMFI's TER portal holds nothing earlier.
-    A caller computing (years * 12) instead would promise months that do not exist -- and
-    the UI's own estimate was separately wrong by a constant, offering 18 months for a
-    "since 2026" that is nine months long."""
-    today = datetime.date.today()
-    span = (today.year - start_year) * 12 + today.month
-    return AmfiTerClient.recent_months(max(1, span))
-
-
-_TER_BACKFILL_FRESH = {
-    "is_running": True, "should_stop": False, "total_months": 0, "current_month_idx": 0,
-    "current_month_str": "", "skipped_months": 0, "records_added": 0, "last_error": None,
-    "finished_at": None, "outcome": None, "failed_months": 0, "partial_months": 0, "last_progress_at": None,
-}
-
-
-def _ter_backfill_worker(n_months: int, resume: bool = True):
-    # Claimed before anything that can raise and released in `finally`, as the NAV worker
-    # does: a raise here used to leave is_running set, and every later Start got a 409.
-    with _TER_BACKFILL_LOCK:
-        TER_BACKFILL_STATE.update({**_TER_BACKFILL_FRESH, "started_at": time.time()})
-    stopped_early = False
-    failed_months = 0
-    pending: List[str] = []
-    try:
-        all_months = AmfiTerClient.recent_months(n_months)
-        current_month = AmfiTerClient.current_month_str()
-        con = db.get_connection()
-        try:
-            completed = bulk.completed_units(con, TER_BACKFILL_JOB) if resume else set()
-        finally:
-            con.close()
-
-        pending = [m for m in all_months if m not in completed]
-        skipped = len(all_months) - len(pending)
-        with _TER_BACKFILL_LOCK:
-            TER_BACKFILL_STATE["total_months"] = len(all_months)
-            TER_BACKFILL_STATE["skipped_months"] = skipped
-
-        if skipped:
-            logger.info(f"Starting historical TER backfill: {len(pending)} month(s) to process "
-                        f"({skipped} already completed in previous run -- resuming, not redoing).")
-        else:
-            logger.info(f"Starting historical TER backfill: {len(pending)} month(s) to process.")
-
-        for i, month in enumerate(pending):
-            with _TER_BACKFILL_LOCK:
-                if TER_BACKFILL_STATE["should_stop"]:
-                    stopped_early = True
-                    break
-                TER_BACKFILL_STATE["current_month_idx"] = i + 1
-                TER_BACKFILL_STATE["current_month_str"] = month
-                TER_BACKFILL_STATE["last_progress_at"] = time.time()
-
-            try:
-                month_stats: Dict[str, Any] = {}
-                success, msg = sync_official_ter(_trigger=TER_BACKFILL_TRIGGER, months=[month], stats=month_stats)
-                rows_written = int(month_stats.get("rows_written") or 0)
-                # A success can still have lost a few pages (under TER_INCOMPLETE_FRACTION).
-                # Checkpointed "done", resume skipped that month for good and its missing
-                # pages were never fetched; "partial" is retried by the next run.
-                partial = success and int(month_stats.get("pages_failed") or 0) > 0
-                with _TER_BACKFILL_LOCK:
-                    # Was pinned at 0 for the whole run, so the progress card reported "0 records"
-                    # after writing 1.4M of them, and every checkpoint logged rows_written = 0.
-                    TER_BACKFILL_STATE["records_added"] += rows_written
-                    TER_BACKFILL_STATE["last_progress_at"] = time.time()
-                    if not success:
-                        TER_BACKFILL_STATE["last_error"] = f"{month}: {msg}"
-                    elif partial:
-                        TER_BACKFILL_STATE["partial_months"] += 1
-
-                # A month is fetched whole (a Stop is only read between months), so a success
-                # is checkpointed even when a Stop arrived meanwhile -- it used to be skipped,
-                # and the next run fetched the same month again. Never the current month: it
-                # is still gaining disclosures, and a "done" mark would make every later run
-                # skip it (the NAV backfill's newest chunk is left unmarked for the same reason).
-                con = db.get_connection()
-                try:
-                    if not success:
-                        failed_months += 1
-                        bulk.checkpoint_mark(con, TER_BACKFILL_JOB, month, "failed", detail=msg[:500])
-                    elif month != current_month:
-                        bulk.checkpoint_mark(con, TER_BACKFILL_JOB, month, "partial" if partial else "done",
-                                             rows_written=rows_written, detail=msg[:500] if partial else None)
-                finally:
-                    con.close()
-            except Exception as e:
-                failed_months += 1
-                logger.error(f"Error backfilling TER for {month}: {e}")
-                with _TER_BACKFILL_LOCK:
-                    TER_BACKFILL_STATE["last_error"] = f"{month}: {e}"
-                try:
-                    con = db.get_connection()
-                    try:
-                        bulk.checkpoint_mark(con, TER_BACKFILL_JOB, month, "failed", detail=str(e)[:500])
-                    finally:
-                        con.close()
-                except Exception:
-                    pass
-
-            time.sleep(0.2)
-    except Exception as e:  # noqa: BLE001 -- a worker must never die holding the run state
-        logger.exception("TER historical backfill aborted")
-        with _TER_BACKFILL_LOCK:
-            TER_BACKFILL_STATE["last_error"] = str(e)
-        stopped_early = None
-    finally:
-        with _TER_BACKFILL_LOCK:
-            TER_BACKFILL_STATE["is_running"] = False
-            TER_BACKFILL_STATE["should_stop"] = False
-            TER_BACKFILL_STATE["finished_at"] = time.time()
-            TER_BACKFILL_STATE["failed_months"] = failed_months
-            TER_BACKFILL_STATE["outcome"] = _backfill_outcome(stopped_early is None, bool(stopped_early), failed_months)
-            done_idx = TER_BACKFILL_STATE["current_month_idx"]
-
-    if stopped_early is None:
-        return
-    if stopped_early:
-        logger.info(f"TER historical backfill stopped by user request after {done_idx} of {len(pending)} month(s).")
-    elif failed_months:
-        logger.warning(f"TER historical backfill finished with {failed_months} failed month(s) of {len(pending)}; "
-                       f"they are retried on the next run.")
-    else:
-        logger.info(f"TER historical backfill completed for {len(pending)} month(s).")
-
-def start_ter_backfill(n_months: int = 12, resume: bool = True) -> bool:
-    """Launches a deeper historical TER backfill in a background worker thread with durable
-    checkpointing. The run is claimed here, under the lock, before the thread exists: the
-    worker used to claim it itself after a database read, so a double-click could pass this
-    check twice and start two workers fetching the same months."""
-    with _TER_BACKFILL_LOCK:
-        if TER_BACKFILL_STATE["is_running"]:
-            return False
-        TER_BACKFILL_STATE.update({**_TER_BACKFILL_FRESH, "started_at": time.time()})
-    try:
-        if not resume:
-            clear_ter_backfill_checkpoints()
-        threading.Thread(target=_ter_backfill_worker, args=(n_months, resume),
-                         name=TER_BACKFILL_THREAD_NAME, daemon=True).start()
-    except Exception:
-        with _TER_BACKFILL_LOCK:
-            TER_BACKFILL_STATE["is_running"] = False
-        raise
-    return True
-
-
-TER_BACKFILL_THREAD_NAME = "AMFI_TER_backfill"
-
-
-def sync_amc_90d_history(mf_id: int, amc_name: str, days: int = 90) -> Tuple[int, int]:
-    """Serialized via db.WRITE_LOCK — see sync_daily_nav()."""
-    with db.WRITE_LOCK:
-        return _sync_amc_90d_history_impl(mf_id, amc_name, days)
-
-def _sync_amc_90d_history_impl(mf_id: int, amc_name: str, days: int = 90) -> Tuple[int, int]:
-    """
-    Downloads 90-day NAV history for a single AMC and stores in DuckDB.
-    Uses high-speed DataFrame staging bulk operations.
-    """
+    For the schemes the daily file had already renamed to their fund's base name before the
+    variant was kept. The 06:00 NAV-history run labels every scheme alive on its day as it
+    ingests it; this reaches the ones that closed since (one sampled day a month finds any
+    plan that lived a month). A day AMFI does not answer is reported and skipped."""
     client = AmfiClient()
-    today = datetime.date.today()
-    from_date = today - datetime.timedelta(days=days)
-
-    raw_text = client.download_amc_90d_report(mf_id, from_date, today)
-    if not raw_text or len(raw_text) < 100:
-        return 0, 0
-
-    schemes_dict = {}
-    nav_rows = []
-
-    for scheme_meta, nav_record in client.parse_amfi_nav_lines(raw_text, default_amc=amc_name):
-        code = scheme_meta["scheme_code"]
-        if code not in schemes_dict:
-            schemes_dict[code] = scheme_meta
-        nav_rows.append((nav_record["scheme_code"], nav_record["nav_date"], nav_record["nav"]))
-
-    if not nav_rows:
-        return 0, 0
-
-    try:
-        # No clearing: each scheme's metadata here is taken from its first -- oldest -- row,
-        # up to 90 days stale. See _merge_amfi_payload's reinvestment_clears.
-        return _merge_amfi_payload(schemes_dict, nav_rows, label=f"amc {amc_name}",
-                                   reinvestment_clears=False, historical=True)
-    except Exception as e:
-        logger.error(f"Error updating database for AMC {amc_name}: {e}")
-        return 0, 0
+    found: Dict[int, str] = {}
+    failed: List[str] = []
+    for day in days:
+        text = client.download_history_day(day, deadline_seconds)
+        rows = 0
+        for meta, _nav in client.parse_amfi_nav_lines(text or ""):
+            rows += 1
+            if meta.get("plan_variant"):
+                found.setdefault(int(meta["scheme_code"]), meta["plan_variant"])
+        if not rows:
+            failed.append(day.isoformat())
+    labelled = 0
+    if found:
+        codes, variants = zip(*found.items())
+        with db.WRITE_LOCK, db.get_connection() as con:
+            labelled = con.execute(
+                """UPDATE schemes SET plan_variant = v.variant
+                   FROM unnest(%s::bigint[], %s::text[]) AS v(code, variant)
+                   WHERE schemes.scheme_code = v.code AND schemes.plan_variant IS NULL""",
+                (list(codes), list(variants))).rowcount
+    logger.info(f"Plan variants: {len(found):,} named across {len(days) - len(failed)} report(s), "
+                f"{labelled:,} newly labelled; no report for {failed or 'none'}.")
+    return {"named": len(found), "labelled": labelled, "days_without_report": failed}
 
 
-def get_latest_expected_trading_date() -> datetime.date:
-    """
-    Computes the most recent business date for which official AMFI closing NAVs should already be published.
-    Considers the 23:00 IST publication window and weekend market closures.
-    """
-    now_ist = datetime.datetime.utcnow() + datetime.timedelta(hours=5, minutes=30)
-    today = now_ist.date()
-    weekday = today.weekday()  # 0=Monday, ..., 4=Friday, 5=Saturday, 6=Sunday
+def ingest_history_report(raw_text: str, label: str, should_stop: Optional[Any] = None,
+                          stats: Optional[Dict[str, Any]] = None,
+                          client: Optional["AmfiClient"] = None,
+                          date_range: Optional[Tuple[datetime.date, datetime.date]] = None) -> Tuple[int, int]:
+    """Parses one AMFI NAV-history report (any range, any scheme types) and merges it into
+    schemes + nav_history under db.WRITE_LOCK, as history: raw figures never overwrite a
+    split-normalised NAV, and a blank reinvestment ISIN clears nothing. Returns (schemes,
+    NAV rows) submitted; `stats` gets `nav_changed`, the rows actually inserted or corrected.
 
-    # Before 23:00 IST: today's market NAVs are not yet published; latest available is previous trading day
-    if now_ist.hour < 23:
-        if weekday == 0:  # Monday morning/afternoon -> Friday
-            return today - datetime.timedelta(days=3)
-        elif weekday == 6:  # Sunday -> Friday
-            return today - datetime.timedelta(days=2)
-        elif weekday == 5:  # Saturday -> Friday
-            return today - datetime.timedelta(days=1)
-        else:  # Tuesday to Friday morning/afternoon -> Yesterday
-            return today - datetime.timedelta(days=1)
-    else:
-        # After 23:00 IST:
-        if weekday in (5, 6):  # Saturday or Sunday night -> Friday
-            days_back = 1 if weekday == 5 else 2
-            return today - datetime.timedelta(days=days_back)
-        else:
-            # Monday to Friday night -> Today's NAV is available
-            return today
+    Shared by Dagster's NAV-history partitions and the catch-up's missed days, so both store
+    a report exactly the same way. The caller has already checked it is a report.
 
-
-#: The evening NAV pass. AMFI's file carries the day's NAVs from about 23:00 (when
-#: get_latest_expected_trading_date starts expecting them); the sync waits half an hour so
-#: the late AMCs are in it.
-EVENING_SYNC = datetime.time(23, 30)
-#: How long that pass may take after its slot before "behind" means overdue.
-EVENING_SYNC_GRACE = datetime.timedelta(minutes=20)
-PUBLISH_FROM = datetime.time(23, 0)
-
-
-def evening_sync_pending(now_ist: Optional[datetime.datetime] = None) -> bool:
-    """True from 23:00 on a weekday until the evening sync's slot (plus grace) has passed,
-    while the background daemon is on: the database is a day behind AMFI then, but only
-    because the scheduled sync has not had its turn -- nothing for the owner to do. The
-    top bar used to tell them to "catch up in Data Management" every weekday night from
-    23:00 to 23:30."""
-    if not settings.enable_sync_daemon:
-        return False
-    now = now_ist or _now_ist()
-    if now.weekday() >= 5:
-        return False
-    deadline = datetime.datetime.combine(now.date(), EVENING_SYNC) + EVENING_SYNC_GRACE
-    return now.time() >= PUBLISH_FROM and now < deadline
-
-
-def is_database_stale() -> Tuple[bool, Optional[datetime.date], Optional[datetime.date]]:
-    """
-    Checks whether the local DuckDB database is behind the latest expected AMFI publication date.
-    Returns (is_stale, current_max_date, expected_date).
-    """
-    try:
-        stats = db.get_database_stats()
-        max_dt = stats.get("max_date")
-        if not max_dt:
-            return True, None, get_latest_expected_trading_date()
-        if isinstance(max_dt, str):
-            max_d = pd.to_datetime(max_dt).date()
-        elif isinstance(max_dt, datetime.datetime):
-            max_d = max_dt.date()
-        else:
-            max_d = max_dt
-        expected = get_latest_expected_trading_date()
-        is_stale = max_d < expected
-        return is_stale, max_d, expected
-    except Exception as e:
-        logger.warning(f"Could not check database staleness: {e}")
-        return False, None, None
-
-
-def catch_up(trigger: str = "heartbeat") -> Optional[str]:
-    """Brings the database up to date if it has fallen behind; returns the job kind it ran.
-
-    * The nightly full refresh was missed (machine off at 00:05) or failed: the whole chain,
-      after filling any missed days -- plans, TER, the NAV re-check and the audit included,
-      not just NAVs, which used to leave those a day behind until the next midnight.
-    * Only NAVs are behind: missed days filled, then today's NAVs.
-
-    A fresh database with no NAVs yet gets the NAV catch-up only; the full chain has
-    nothing to identify plans or match TER against until NAVs exist."""
-    stale, current_max, expected = is_database_stale()
-    if current_max is not None and full_refresh_due(_load_last_jobs(strict=True).get("full")):
-        logger.info(f"Full refresh due ({trigger}): none has succeeded since the last nightly slot.")
-        return "full" if run_sync_job("full", trigger, _catchup_full_body) is not None else None
-    if stale:
-        logger.info(f"Database behind ({trigger}): local data at {current_max}, expected {expected}. Catching up...")
-        return "catchup" if run_sync_job("catchup", trigger, _catchup_body) is not None else None
-    return None
-
-
-def check_and_catchup_sync() -> bool:
-    """Kept for callers of the old name; see catch_up()."""
-    return catch_up("catchup") is not None
-
-
-def run_scheduled_sync_daemon():
-    """
-    Background daemon that runs daily sync at 00:05 IST, runs immediate catch-up on startup,
-    and runs hourly heartbeats so no missed syncs ever leave the database behind.
-    """
-    import schedule
-
-    logger.info("Starting AMFI daily sync daemon in background thread...")
-
-    # 1. Startup catch-up: if the machine was off overnight, the missed full refresh (or just
-    # the missed NAVs) runs now rather than waiting for the next midnight.
-    ran = None
-    try:
-        time.sleep(3)  # Brief delay to allow initial app load before launching catch-up
-        ran = catch_up("startup")
-    except Exception as e:
-        logger.error(f"Startup catch-up error: {e}")
-
-    # 1b. This month's official TER on start, unless the catch-up's full refresh has just
-    # fetched it or one was fetched in the last few hours (see startup_ter_due).
-    if ran != "full" and startup_ter_due(_load_last_jobs()):
-        try:
-            run_sync_job("ter", "startup", _ter_body)
-        except Exception as e:
-            logger.error(f"Startup TER sync error: {e}")
-
-    # 2. Daily midnight triggers (when AMFI finalizes the day's NAVs). The 00:05 run is the
-    # full refresh -- NAVs, then the plan/option resolution that depends on those NAVs, then
-    # TER (whose matching depends on the plan), then ONE summary rebuild. The late run is
-    # NAVs only: TER is a monthly disclosure and plans do not change intraday. Both go
-    # through the job tracker, so they show on the page and never overlap another sync.
-    schedule.every().day.at("00:05").do(run_sync_job, "full", "scheduled_00:05", _full_body)
-    schedule.every().day.at(EVENING_SYNC.strftime("%H:%M")).do(run_sync_job, "nav", "scheduled_23:30", _nav_body)
-
-    # 3. Hourly heartbeat: a missed or failed full refresh, or NAVs that have fallen behind.
-    schedule.every(1).hours.do(catch_up, "heartbeat")
-
-    while True:
-        try:
-            schedule.run_pending()
-        except Exception as loop_err:
-            logger.error(f"Error during schedule.run_pending(): {loop_err}")
-        time.sleep(30)
-
-
-_SYNC_DAEMON_THREAD = None
-_SYNC_DAEMON_LOCK = threading.Lock()
-
-def ensure_sync_daemon_running():
-    """
-    Idempotent thread starter. Ensures the background sync daemon is active,
-    regardless of which page/request accesses the app first.
-
-    GATED behind settings.enable_sync_daemon (default True) -- see
-    app/core/config.py. This backend is the sole writer of its PostgreSQL
-    database (see app/db/connection.py), so the flag is an explicit off-switch
-    for e.g. a read-only exploration session, not a cross-process safety guard.
-    """
-    global _SYNC_DAEMON_THREAD
-    if not settings.enable_sync_daemon:
-        logger.info("Sync daemon NOT started: ENABLE_SYNC_DAEMON is false.")
-        return
-    with _SYNC_DAEMON_LOCK:
-        if _SYNC_DAEMON_THREAD is None or not _SYNC_DAEMON_THREAD.is_alive():
-            _SYNC_DAEMON_THREAD = threading.Thread(
-                target=run_scheduled_sync_daemon,
-                name="AMFI_Sync_Daemon",
-                daemon=True
-            )
-            _SYNC_DAEMON_THREAD.start()
-            logger.info("AMFI scheduled sync daemon thread started successfully.")
-
-
-
-# --- HISTORICAL MULTI-YEAR BACKFILL ENGINE (2020 TO PRESENT) ---
-
-BACKFILL_STATE = {
-    "is_running": False,
-    "should_stop": False,
-    "total_chunks": 0,
-    "current_chunk_idx": 0,
-    "current_chunk_str": "",
-    "records_added": 0,
-    "schemes_added": 0,
-    "last_error": None,
-    "started_at": None,
-    "finished_at": None,
-    #: Set when a run ends: "completed" | "stopped" | "failed" | "aborted".
-    "outcome": None,
-    "failed_chunks": 0,
-    #: Why the closing split repair failed, when it did.
-    "splits_error": None,
-    #: When the run last moved (a chunk started or finished): lets the page tell slow from stuck.
-    "last_progress_at": None,
-}
-_BACKFILL_LOCK = threading.Lock()
-
-def get_backfill_status() -> dict:
-    with _BACKFILL_LOCK:
-        return dict(BACKFILL_STATE)
-
-def stop_historical_backfill():
-    """Unconditional, matching stop_ter_backfill() above -- a previous version of this
-    function only set should_stop under an ``if BACKFILL_STATE["is_running"]:`` guard,
-    which could silently no-op a stop request that landed in the narrow window around a
-    status read/write race, with zero feedback that anything had gone wrong. Harmless to
-    call when idle either way: _historical_backfill_worker() resets should_stop to False
-    when a run starts and again when it ends, and nothing outside that worker reads it."""
-    with _BACKFILL_LOCK:
-        BACKFILL_STATE["should_stop"] = True
-
-#: The backfill's chunks are cells of one fixed grid: BACKFILL_CHUNK_DAYS-day ranges counted
-#: forward from BACKFILL_GRID_ORIGIN. A chunk's date range is its checkpoint key, so the
-#: grid has to be the same on every run. It used to be counted backwards from *today*, which
-#: moved every boundary by a day each day: a checkpoint written yesterday never matched
-#: again, a "resumed" backfill re-downloaded everything, and the completed-range count grew
-#: with every run (97 stored for a 49-chunk range). The origin matches the earliest start
-#: year the API accepts, so no start year needs a cell before it.
-BACKFILL_GRID_ORIGIN = datetime.date(2000, 1, 1)
-#: 89 days inclusive, inside AMFI's 90-day limit per history request.
-BACKFILL_CHUNK_DAYS = 89
-
-
-def _grid_cell(index: int) -> Tuple[datetime.date, datetime.date]:
-    start = BACKFILL_GRID_ORIGIN + datetime.timedelta(days=BACKFILL_CHUNK_DAYS * index)
-    return start, start + datetime.timedelta(days=BACKFILL_CHUNK_DAYS - 1)
-
-
-def generate_backfill_chunks(start_year: int = 2020, today: Optional[datetime.date] = None) -> list:
-    """The grid cells from the one holding 1 January of `start_year` to the one holding
-    today, newest first, as (from, to) date pairs.
-
-    The oldest cell can begin up to 88 days before that 1 January: it is a whole cell, so
-    its key is the same whatever start year asked for it. The newest is cut off at today;
-    see _chunk_is_complete for why that one is never checkpointed."""
-    today = today or _now_ist().date()
-    if datetime.date(start_year, 1, 1) > today:
-        return []
-    first = max(0, (datetime.date(start_year, 1, 1) - BACKFILL_GRID_ORIGIN).days // BACKFILL_CHUNK_DAYS)
-    last = (today - BACKFILL_GRID_ORIGIN).days // BACKFILL_CHUNK_DAYS
-    chunks = []
-    for index in range(last, first - 1, -1):
-        frm, to = _grid_cell(index)
-        chunks.append((frm, min(to, today)))
-    return chunks
-
-
-def _chunk_is_complete(to_date: datetime.date, today: datetime.date) -> bool:
-    """Whether a chunk's whole range lies in the past. The cell holding today is still
-    gaining days, so it is downloaded but never checkpointed: marking it done would skip
-    the rest of that cell forever (the daily sync never fills an older day)."""
-    return to_date < today
-
-
-def _is_grid_unit(unit: str) -> bool:
-    """Whether a checkpoint key names a cell of the current grid. Keys written before the
-    grid was fixed name ranges no run will ever produce again."""
-    try:
-        frm, to = (datetime.date.fromisoformat(part) for part in unit.split(".."))
-    except ValueError:
-        return False
-    offset = (frm - BACKFILL_GRID_ORIGIN).days
-    return offset >= 0 and offset % BACKFILL_CHUNK_DAYS == 0 and (to - frm).days == BACKFILL_CHUNK_DAYS - 1
-
-class ChunkDownloadError(RuntimeError):
-    """AMFI did not return a usable NAV report for this chunk.
-
-    Raised rather than returned as (0, 0) because the worker checkpoints whatever
-    it gets back without an exception: an unusable download reported as "zero rows"
-    marks that date range *done*, so every later resume skips it and the gap is
-    never filled. Observed for real on 2026-09-23, when the historical-report
-    endpoint began serving its own HTML form page (which parses to zero rows)
-    instead of the report; a whole backfill would have checkpointed itself
-    complete having ingested nothing."""
-
-
-def _looks_like_nav_report(raw_text: str) -> bool:
-    """True for AMFI's text report (daily or historical), which always carries the
-    "Scheme Code" header. An error/form page served with HTTP 200 does not -- which
-    is the only way to tell the two apart, since both arrive as a 200 with a body."""
-    return "scheme code" in raw_text[:4000].lower()
-
-
-def backfill_single_chunk(from_date: datetime.date, to_date: datetime.date,
-                          should_stop: Optional[Any] = None,
-                          stats: Optional[Dict[str, Any]] = None) -> Tuple[int, int]:
-    """Downloads one chunk, then merges it under db.WRITE_LOCK. The download itself (tens of
-    MB, tens of seconds) is outside the lock, so the nightly sync or a manual rebuild no
-    longer waits behind a slow AMFI response -- only behind the merge.
-
-    `should_stop` is the caller's own cancellation check, polled between committed batches.
-    Only the backfill worker passes one. It used to be read from the backfill's global stop
-    flag for every caller -- and that flag stays set after a Stop -- so a later catch-up
-    filling missed days merged nothing at all and logged success."""
-    return _backfill_single_chunk_impl(from_date, to_date, should_stop, stats)
-
-def _backfill_single_chunk_impl(from_date: datetime.date, to_date: datetime.date,
-                                should_stop: Optional[Any] = None,
-                                stats: Optional[Dict[str, Any]] = None) -> Tuple[int, int]:
-    """Downloads a single historical chunk for ALL mutual funds across India and bulk merges into DuckDB."""
-    client = AmfiClient()
-    logger.info(f"Downloading historical chunk: {from_date} to {to_date}...")
-    raw_text = client.download_bulk_historical_report(from_date, to_date)
-    if not raw_text or len(raw_text) < 100:
-        raise ChunkDownloadError(f"Empty or failed download for chunk {from_date} to {to_date}")
-    if not _looks_like_nav_report(raw_text):
-        raise ChunkDownloadError(
-            f"AMFI returned {len(raw_text):,} bytes that are not a NAV report (no 'Scheme Code' header) "
-            f"for chunk {from_date} to {to_date} -- the portal is likely serving an error or form page."
-        )
-
+    `date_range`, the range that was asked for: rows dated outside it are not stored (a
+    report for other dates than asked would otherwise mark the asked range done with its own
+    days missing), and are counted in stats["outside_range"]. stats also gets the first and
+    last date and the number of distinct dates the report did carry, so a short report shows."""
+    client = client or AmfiClient()
     # Step-by-step timing: kept from the investigation that found the quadratic staging
-    # merge (see db/bulk.py). This chunk's date range hung twice with zero log output past
+    # merge (see db/bulk.py). A chunk's date range hung twice with zero log output past
     # the download, and per-step timing is what localized it -- worth keeping permanently
     # so the next regression here is one log read away instead of another investigation.
     _t_parse_start = time.time()
     schemes_dict = {}
     nav_rows = []
+    outside = 0
     for scheme_meta, nav_record in client.parse_amfi_nav_lines(raw_text):
+        nav_date = nav_record["nav_date"]
+        if date_range is not None and nav_date is not None and not (date_range[0] <= nav_date <= date_range[1]):
+            outside += 1
+            continue
         code = scheme_meta["scheme_code"]
         if code not in schemes_dict:
             schemes_dict[code] = scheme_meta
-        nav_rows.append((nav_record["scheme_code"], nav_record["nav_date"], nav_record["nav"]))
-    logger.info(f"backfill chunk {from_date}-{to_date}: line parsing done in {time.time() - _t_parse_start:.1f}s -- {len(schemes_dict):,} unique schemes, {len(nav_rows):,} NAV rows.")
+        nav_rows.append((nav_record["scheme_code"], nav_date, nav_record["nav"]))
+    logger.info(f"{label}: line parsing done in {time.time() - _t_parse_start:.1f}s -- {len(schemes_dict):,} unique schemes, {len(nav_rows):,} NAV rows.")
+    dates = {d for _, d, _ in nav_rows if d is not None}
+    if stats is not None:
+        stats.update(outside_range=outside, distinct_dates=len(dates),
+                     first_date=min(dates).isoformat() if dates else None,
+                     last_date=max(dates).isoformat() if dates else None)
+    if outside:
+        logger.warning(f"{label}: {outside:,} rows dated outside {date_range[0]}..{date_range[1]} were not stored.")
 
     # A *valid* report that happens to carry no rows (a range older than AMFI's own
-    # history) is genuinely complete, so this returns rather than raising: the chunk gets
-    # checkpointed and is never re-downloaded. Only an unusable response raises, above.
+    # history) is genuinely complete, so this returns rather than raising: the range is
+    # recorded as done and never re-downloaded. Only an unusable response raises, earlier.
     if not nav_rows:
-        logger.info(f"Chunk {from_date} to {to_date}: valid report, no NAV rows in range -- nothing to ingest.")
+        logger.info(f"{label}: valid report, no NAV rows in range -- nothing to ingest.")
+        if stats is not None:
+            stats.setdefault("nav_changed", 0)
         return 0, 0
 
     _t_merge_start = time.time()
     with db.WRITE_LOCK:
         sch_cnt, nav_cnt = _merge_amfi_payload(
             schemes_dict, nav_rows,
-            label=f"backfill {from_date}-{to_date}",
+            label=label,
             # Polled between committed batches: a stop request lands within one batch
-            # instead of after the whole chunk, and every batch already committed stays.
+            # instead of after the whole report, and every batch already committed stays.
             should_stop=should_stop,
             reinvestment_clears=False,
             historical=True,
             stats=stats,
         )
-    logger.info(f"backfill chunk {from_date}-{to_date}: merged {nav_cnt:,} NAVs / "
-                f"{sch_cnt:,} schemes in {time.time() - _t_merge_start:.1f}s.")
+    logger.info(f"{label}: merged {nav_cnt:,} NAVs / {sch_cnt:,} schemes in {time.time() - _t_merge_start:.1f}s.")
     return sch_cnt, nav_cnt
-
-BACKFILL_JOB = "historical_nav_backfill"
-BACKFILL_THREAD_NAME = "AMFI_NAV_backfill"
-
-
-def _chunk_unit(frm: datetime.date, to_dt: datetime.date) -> str:
-    """Stable identity for one chunk of work, used as its checkpoint key. Derived
-    from the date range, not the chunk's position in the list, so it stays valid
-    when the list is regenerated with a different start year or a later end date."""
-    return f"{frm.isoformat()}..{to_dt.isoformat()}"
-
-
-def get_backfill_progress() -> dict:
-    """Durable progress, as opposed to get_backfill_status()'s in-memory view of the
-    *current* run -- this survives a stop, a crash and a container restart. Counts only
-    checkpoints on the current chunk grid; older keys can never be skipped by a run again,
-    so counting them would claim ranges as "already ingested" that the next run redoes."""
-    con = db.get_connection()
-    try:
-        done = {u for u in bulk.completed_units(con, BACKFILL_JOB) if _is_grid_unit(u)}
-        return {"completed_chunks": len(done), "completed_units": sorted(done)}
-    finally:
-        con.close()
-
-
-def _backfill_stop_requested() -> bool:
-    with _BACKFILL_LOCK:
-        return bool(BACKFILL_STATE["should_stop"])
-
-
-def _backfill_outcome(aborted: bool, stopped: bool, failed_units: int, repair_failed: bool = False) -> str:
-    """How a backfill run ended, for the page: "aborted", "stopped", "failed" (some units
-    failed, or the closing split repair did) or "completed"."""
-    if aborted:
-        return "aborted"
-    if stopped:
-        return "stopped"
-    if failed_units or repair_failed:
-        return "failed"
-    return "completed"
-
-
-def _historical_backfill_worker(start_year: int, max_chunks: Optional[int]):
-    # Claimed before anything that can raise, released in `finally`. The release used to sit
-    # after an unguarded summary rebuild: one failure there left is_running set for good, so
-    # every later Start answered 409 and the page showed a run in progress until a restart.
-    with _BACKFILL_LOCK:
-        BACKFILL_STATE.update({
-            "is_running": True, "should_stop": False, "total_chunks": 0, "current_chunk_idx": 0,
-            "current_chunk_str": "", "records_added": 0, "schemes_added": 0, "skipped_chunks": 0,
-            "last_error": None, "started_at": time.time(), "finished_at": None,
-            "outcome": None, "failed_chunks": 0, "splits_error": None, "last_progress_at": time.time(),
-        })
-    stopped = False
-    failed_chunks = 0
-    aborted = False
-    try:
-        # Taken before the chunks: if midnight passes in between, the newest chunk ends after
-        # this date and is treated as incomplete -- the safe direction.
-        today = _now_ist().date()
-        chunks = generate_backfill_chunks(start_year)
-        if max_chunks:
-            chunks = chunks[:max_chunks]
-
-        # Resume rather than restart. Every chunk that finished in a previous run is
-        # recorded durably, so a stopped/crashed/restarted backfill skips straight to
-        # where it left off instead of re-downloading and re-merging an hour of work
-        # it already has.
-        con = db.get_connection()
-        try:
-            already_done = bulk.completed_units(con, BACKFILL_JOB)
-        finally:
-            con.close()
-        pending = [(f, t) for (f, t) in chunks if _chunk_unit(f, t) not in already_done]
-        skipped = len(chunks) - len(pending)
-        with _BACKFILL_LOCK:
-            BACKFILL_STATE["total_chunks"] = len(pending)
-            BACKFILL_STATE["skipped_chunks"] = skipped
-
-        if skipped:
-            logger.info(f"Starting historical backfill: {len(pending)} chunks to process "
-                        f"({skipped} already completed in a previous run -- resuming, not redoing).")
-        else:
-            logger.info(f"Starting historical backfill: {len(pending)} chunks to process.")
-
-        for i, (frm, to_dt) in enumerate(pending):
-            with _BACKFILL_LOCK:
-                if BACKFILL_STATE["should_stop"]:
-                    stopped = True
-                    break
-                BACKFILL_STATE["current_chunk_idx"] = i + 1
-                BACKFILL_STATE["current_chunk_str"] = f"{frm.strftime('%d-%b-%Y')} to {to_dt.strftime('%d-%b-%Y')}"
-                BACKFILL_STATE["last_progress_at"] = time.time()
-
-            complete = _chunk_is_complete(to_dt, today)
-            try:
-                chunk_stats: Dict[str, Any] = {}
-                sch_cnt, nav_cnt = backfill_single_chunk(frm, to_dt, should_stop=_backfill_stop_requested,
-                                                         stats=chunk_stats)
-                with _BACKFILL_LOCK:
-                    # Rows actually stored, not rows read: re-running over history already
-                    # held used to report millions "ingested" while storing nothing.
-                    BACKFILL_STATE["records_added"] += int(chunk_stats.get("nav_changed", 0))
-                    BACKFILL_STATE["schemes_added"] = max(BACKFILL_STATE["schemes_added"], sch_cnt)
-                    BACKFILL_STATE["last_progress_at"] = time.time()
-                    cut_short = BACKFILL_STATE["should_stop"]
-                stopped = stopped or cut_short
-                # Only a chunk that ran to completion is checkpointed. A chunk cut short
-                # by a stop request committed a correct *prefix* of its NAV rows, so
-                # leaving it unmarked means the next run redoes it and fills in the rest.
-                if complete and not cut_short:
-                    con = db.get_connection()
-                    try:
-                        bulk.checkpoint_mark(con, BACKFILL_JOB, _chunk_unit(frm, to_dt),
-                                             "done", rows_written=nav_cnt)
-                    finally:
-                        con.close()
-                logger.info(f"Chunk {i+1}/{len(pending)} ({frm} to {to_dt}): ingested {nav_cnt:,} NAVs.")
-                # Every 10th chunk, not every 3rd: refresh_summary_table() recomputes returns/52W
-                # stats across every scheme in one full-table pass, so it's real, non-incremental
-                # cost -- rebuilding it 16 times over a 48-chunk backfill (the old "every 3"
-                # cadence) redid that same full-table work 3x more often than "every 10" for a
-                # marginal freshness gain the UI polls right past anyway (5s refetch interval).
-                # should_stop is still honored between every single chunk regardless (below/above)
-                # -- only the summary-table rebuild cadence changed, not stop responsiveness.
-                if (i + 1) % 10 == 0 or (i + 1) == len(pending):
-                    db.refresh_summary_table()
-            except Exception as e:
-                failed_chunks += 1
-                logger.error(f"Error processing chunk {frm} to {to_dt}: {e}")
-                with _BACKFILL_LOCK:
-                    BACKFILL_STATE["last_error"] = str(e)
-                    BACKFILL_STATE["failed_chunks"] = failed_chunks
-                # Recorded as 'failed', not 'done', so it is retried on the next run
-                # rather than silently skipped -- and so a persistently bad date range
-                # is visible in the table instead of only in a scrolled-past log line.
-                # Not for the chunk holding today: its key changes daily, so a row for it
-                # would never be read again.
-                if complete:
-                    try:
-                        con = db.get_connection()
-                        try:
-                            bulk.checkpoint_mark(con, BACKFILL_JOB, _chunk_unit(frm, to_dt),
-                                                 "failed", detail=str(e)[:500])
-                        finally:
-                            con.close()
-                    except Exception:
-                        pass
-
-            # A short courtesy pause, not a rate-limit workaround -- AMFI documents no per-request
-            # limit for this endpoint, and each chunk's own download (tens of seconds) already
-            # spaces requests out far more than this ever could. Cut from 1s: over a 48-chunk
-            # backfill (2015-present) that alone was 48s of pure dead time contributing nothing.
-            time.sleep(0.2)
-
-        # A backfill imports years of history at once, which is where old redenominations live.
-        # Adjusting before the rebuild means the summary table's returns are computed from a
-        # continuous series rather than from a raw ratio that reads as a -90% collapse.
-        # All history, not the nightly window: a backfill writes years-old days. Skipped when
-        # the run stored nothing (a Stop before the first chunk, a resume over held history):
-        # it is up to 15 minutes under WRITE_LOCK, with Start refused all the while.
-        with _BACKFILL_LOCK:
-            changed_any = BACKFILL_STATE["records_added"] > 0
-            if changed_any:
-                BACKFILL_STATE["current_chunk_str"] = "Adjusting unit splits across all history"
-                BACKFILL_STATE["last_progress_at"] = time.time()
-        if changed_any:
-            try:
-                splits = normalize_splits(full=True)
-                if splits.get("rows_adjusted"):
-                    logger.info(f"Historical backfill: adjusted {splits['rows_adjusted']:,} NAV rows for unit splits.")
-                if not splits.get("ok"):
-                    with _BACKFILL_LOCK:
-                        BACKFILL_STATE["splits_error"] = splits.get("reason")
-            except Exception as e:  # noqa: BLE001 -- recorded, so the page does not say "completed"
-                logger.exception("NAV split normalization after backfill failed")
-                with _BACKFILL_LOCK:
-                    BACKFILL_STATE["splits_error"] = str(e)
-            db.refresh_summary_table()
-    except Exception as e:  # noqa: BLE001 -- a worker must never die holding the run state
-        aborted = True
-        logger.exception("Historical backfill aborted")
-        with _BACKFILL_LOCK:
-            BACKFILL_STATE["last_error"] = str(e)
-    finally:
-        # should_stop is cleared too: a Stop has done its job once the run is over, and a
-        # flag left set is what used to silence the catch-up's missed-day fill.
-        with _BACKFILL_LOCK:
-            BACKFILL_STATE["is_running"] = False
-            BACKFILL_STATE["should_stop"] = False
-            BACKFILL_STATE["finished_at"] = time.time()
-            # What the page says once the run is over. It used to say "completed!" after a
-            # Stop, an abort, every chunk failing, or a failed split repair alike.
-            BACKFILL_STATE["outcome"] = _backfill_outcome(
-                aborted, stopped, failed_chunks, bool(BACKFILL_STATE.get("splits_error")))
-            done_idx = BACKFILL_STATE["current_chunk_idx"]
-            total = BACKFILL_STATE["total_chunks"]
-
-    if aborted:
-        return
-    if stopped:
-        logger.info(f"Historical backfill stopped by user request after {done_idx} of {total} chunk(s).")
-    elif failed_chunks:
-        logger.warning(f"Historical backfill finished with {failed_chunks} failed chunk(s) of {total}; "
-                       f"they are retried on the next run.")
-    else:
-        logger.info("Historical backfill completed successfully.")
-
-def start_historical_backfill(start_year: int = 2020, max_chunks: Optional[int] = None,
-                              resume: bool = True) -> bool:
-    """Launches the historical backfill in a background worker thread.
-
-    Resumes by default, skipping chunks a previous run already completed. Pass
-    resume=False to forget that progress and re-download everything -- worth doing
-    only if AMFI is believed to have restated history. A run applies AMFI's small
-    corrections (within NAV_RESTATEMENT_TOLERANCE) to any NAV it re-downloads, but never
-    a larger difference: those are split-normalised rows, which must keep their scaling.
-
-    The run is claimed here, under the lock, before the thread exists. The worker used to
-    claim it itself after a database read, so two quick Starts could both pass this check
-    and launch two workers downloading the same chunks into one shared progress record."""
-    with _BACKFILL_LOCK:
-        if BACKFILL_STATE["is_running"]:
-            return False
-        BACKFILL_STATE.update({"is_running": True, "should_stop": False, "started_at": time.time(),
-                               "finished_at": None, "last_error": None})
-    try:
-        if not resume:
-            con = db.get_connection()
-            try:
-                n = bulk.clear_checkpoints(con, BACKFILL_JOB)
-                logger.info(f"Historical backfill: cleared {n} checkpoint(s) for a full re-run.")
-            finally:
-                con.close()
-        threading.Thread(target=_historical_backfill_worker, args=(start_year, max_chunks),
-                         name=BACKFILL_THREAD_NAME, daemon=True).start()
-    except Exception:
-        with _BACKFILL_LOCK:
-            BACKFILL_STATE["is_running"] = False
-        raise
-    return True

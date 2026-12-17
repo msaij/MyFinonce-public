@@ -102,19 +102,14 @@ class TestAnnualizationBase:
 
 class TestComputeRiskAdjustedMetrics:
     def test_total_return_is_exact_regardless_of_path(self):
-        """total_return_pct depends only on the first/last NAV *among rows
-        with a defined daily_return* -- compute_risk_adjusted_metrics()
-        deliberately dropna(subset=["daily_return"]) first, and a series's
-        very first row always has a NaN daily_return (pct_change has nothing
-        before it to diff against), so that row is excluded from navs[0].
-        For [100, 90, 130, 80, 200], the row with nav=100 is dropped, so
-        total_return is measured from 90 (the second point) to 200: a
-        (200-90)/90 = 122.222...% move, not from the original 100 -- this
-        was the first version of this test's own wrong assumption, not a
-        code bug; asserting the real, documented behavior here instead."""
+        """total_return_pct runs from the series' first NAV to its last: (200-100)/100 = 100%
+        for [100, 90, 130, 80, 200], whatever the path. It used to start from the first row
+        with a daily return -- the SECOND NAV, since the first has nothing before it to diff
+        against -- which dropped the first move: 122.2% here, and the Holdings Risk tab read
+        1.09% where the Performance tab read 1.19% on the same series (2026-11-23)."""
         df = quant_analytics.compute_daily_returns(_nav_df([100, 90, 130, 80, 200]))
         metrics = quant_analytics.compute_risk_adjusted_metrics(df)
-        assert metrics["total_return_pct"] == pytest.approx((200 - 90) / 90 * 100.0)
+        assert metrics["total_return_pct"] == pytest.approx(100.0)
 
     def test_monotonic_rise_has_no_drawdown_and_calmar_is_none_not_dash(self):
         """A NAV series that only ever goes up has zero drawdown -- Calmar

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hmac
 import logging
 
 from fastapi import HTTPException, Request
@@ -18,6 +19,8 @@ def require_admin_token(request: Request) -> None:
         logger.warning("Admin write rejected: ADMIN_TOKEN not configured")
         raise HTTPException(status_code=401, detail="ADMIN_TOKEN not configured")
     provided = request.headers.get("X-Admin-Token") or ""
-    if provided != settings.admin_token:
+    # Constant-time: `!=` returns at the first differing character, which leaks how much of
+    # a guess was right to anyone who can time the responses.
+    if not hmac.compare_digest(provided.encode("utf-8"), settings.admin_token.encode("utf-8")):
         logger.warning("Admin write rejected: invalid or missing X-Admin-Token")
         raise HTTPException(status_code=401, detail="Unauthorized")

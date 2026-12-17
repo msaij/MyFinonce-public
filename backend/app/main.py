@@ -1,8 +1,8 @@
 """FastAPI backend entrypoint.
 
 Startup event: db.init_db() (idempotent -- creates tables if missing),
-app_logging's capture install + SSE event-loop registration, then
-amfi_sync.ensure_sync_daemon_running() (itself gated on
+app_logging's INFO-level logging setup, then
+app.sync.scheduler.ensure_sync_daemon_running() (itself gated on
 settings.enable_sync_daemon, which defaults to True -- see core/config.py's
 docstring for the history of why that default changed over the course of
 the migration off the original Streamlit app). This backend is the sole
@@ -10,7 +10,6 @@ writer of its own database, so ENABLE_SYNC_DAEMON has only ever been about
 avoiding disruption during active development, never cross-process safety.
 """
 
-import asyncio
 import json
 import logging
 import time
@@ -57,8 +56,8 @@ def _write_access_line(request: Request, status: int, t0: float) -> None:
         dv = get_data_version()
     except Exception:
         dv = None
-    # A server error is a warning, so it still reaches the activity log, which leaves out
-    # this logger's INFO lines (app_logging._QUIET_INFO_LOGGERS).
+    # A server error is a warning, so `docker logs mf_backend 2>&1 | grep WARNING` finds it
+    # among the per-request lines.
     _access_log.log(logging.WARNING if status >= 500 else logging.INFO, json.dumps({
         "method": request.method,
         "path": request.url.path,
@@ -152,25 +151,61 @@ app.include_router(market_calendar.router)
 
 @app.on_event("startup")
 async def on_startup() -> None:
-    from app import amfi_sync, app_logging
+    from app import app_logging
     from app.db import queries as db
     from app.services import news_service
 
     db.init_db()
-    app_logging.ensure_log_capture_installed()
-    app_logging.set_main_loop(asyncio.get_running_loop())  # lets log emits from any thread reach SSE subscribers
-    amfi_sync.ensure_sync_daemon_running()  # itself gated on settings.enable_sync_daemon
+    app_logging.ensure_logging_configured()
+    from app.sync import scheduler
+    scheduler.ensure_sync_daemon_running()  # itself gated on settings.enable_sync_daemon
     news_service.ensure_news_daemon_running()  # itself gated on settings.enable_news_daemon
+    from app.services import holdings_autobackup
+    holdings_autobackup.ensure_running()  # itself gated on settings.enable_holdings_autobackup
+    # Dagster runs write from containers of their own; this is how the API learns of it, and
+    # warms its pages once such a change is done.
+    if settings.enable_data_version_watcher:
+        from app.db.connection import start_data_version_watcher
+        from app.sync import jobs
+
+        start_data_version_watcher(on_tick=jobs.warm_after_outside_change)
     _check_factor_proxy_freshness()
+    _build_asset_class_index_if_missing()
+
+
+def _build_asset_class_index_if_missing() -> None:
+    """The Overview's asset-class lines read a stored index that every sync keeps current. On
+    a database that has never had one (a fresh install, the release that added it), it is
+    built now, in the background: about three minutes. Only where the app runs its schedule."""
+    if not settings.enable_sync_daemon:
+        return
+    try:
+        from app.db import asset_class_index
+
+        if asset_class_index.is_built():
+            return
+    except Exception:  # noqa: BLE001 -- a startup check must never stop the app
+        _error_log.exception("Could not tell whether the asset-class index is built")
+        return
+    import threading
+
+    from app import amfi_sync
+
+    threading.Thread(target=amfi_sync.refresh_asset_class_index, name="asset-class-index", daemon=True).start()
 
 
 @app.on_event("shutdown")
 async def on_shutdown() -> None:
     # The news daemon is a daemon=True thread, so nothing else would stop it: a
     # TestClient exit or a --reload would leave it sweeping against a closed pool.
+    from app.db.connection import stop_data_version_watcher
     from app.services import news_service
 
+    from app.services import holdings_autobackup
+
     news_service.stop_news_daemon()
+    holdings_autobackup.stop()
+    stop_data_version_watcher()
 
 
 def _check_factor_proxy_freshness() -> None:
@@ -189,13 +224,31 @@ def _check_factor_proxy_freshness() -> None:
                 last = row[0] if row else None
                 if last is None or last < cutoff:
                     logging.getLogger("factor_model").warning(
-                        "Factor proxy %s (scheme %s) last NAV %s is older than 7 sessions",
+                        "Factor proxy %s (scheme %s) last NAV %s is more than 7 days old",
                         key, code, last,
                     )
         finally:
             con.close()
-    except Exception:
-        pass
+    except Exception as e:
+        # A startup check: it must never stop the app, but a failure is still worth a line.
+        logging.getLogger("factor_model").warning("Could not check the factor proxies' NAV dates: %s", e)
+
+
+@app.get("/api/health/live")
+def health_live() -> dict:
+    """Liveness, for Docker's healthcheck and dev.ps1: the process answers and the pool
+    reaches the database. Docker used to poll /api/health every 10 s, which also gathers
+    diagnostics (counts over the 27M-row nav_history among them): 0.8 s a call and 4,540 s
+    of server time in the 16 hours logged up to 2026-11-20, more than every other endpoint
+    together."""
+    from app.db.connection import get_connection
+
+    con = get_connection()
+    try:
+        con.execute("SELECT 1").fetchone()
+    finally:
+        con.close()
+    return {"status": "ok"}
 
 
 @app.get("/api/health")
@@ -215,7 +268,8 @@ def health() -> dict:
         stats = db.get_database_stats()
         extra["nav_max_date"] = str(stats.get("max_date") or "") or None
         extra["ter_official_schemes"] = stats.get("ter_official_schemes", 0)
-        q = db.get_data_quality()
+        # Not get_data_quality(): that counts all of nav_history (27M rows) on every call.
+        q = db.factor_proxy_freshness()
         extra["factor_market_last_nav"] = q.get("factor_market_last_nav")
         extra["factor_momentum_last_nav"] = q.get("factor_momentum_last_nav")
         extra["factor_proxy_codes"] = q.get("factor_proxy_codes") or {}

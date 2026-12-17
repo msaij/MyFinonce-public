@@ -43,3 +43,63 @@ def test_without_an_expected_date_freshness_is_not_reported(pg_db):
     db.refresh_summary_table()
     live = coverage.live_scheme_coverage()
     assert live["nav_current"] is None and live["nav_expected_date"] is None
+
+
+def test_a_label_counts_as_confirmed_only_with_evidence_behind_it(pg_db):
+    """'Plan confirmed 99.0%' counted every labelled scheme, including 417 plans with no recorded
+    source: leftovers of an old parser that answered 'Regular' for every blank."""
+    con = connection.get_connection()
+    try:
+        con.executemany(
+            "INSERT INTO schemes (scheme_code, scheme_name, plan_type, plan_source, option_type, option_source)"
+            " VALUES (%s, %s, %s, %s, %s, %s)",
+            [(1, "A", "Direct", "amfi", "Growth", "amfi"),
+             (2, "B", "Regular", "nav_match", "IDCW", "isin"),
+             (3, "C", "Regular", None, "Growth", None),          # labelled, origin unknown
+             (4, "D - Direct Plan", "Direct", "name", "IDCW", "name"),  # read off the name
+             (5, "E", None, None, "Other", None)])                # no label
+        con.executemany("INSERT INTO nav_history (scheme_code, nav_date, nav) VALUES (%s, %s, %s)",
+                        [(c, FRIDAY, 10.0) for c in range(1, 6)])
+    finally:
+        con.close()
+    db.refresh_summary_table()
+    live = coverage.live_scheme_coverage(FRIDAY)
+    assert (live["plan_confirmed"], live["plan_unsourced"], live["plan_inferred"], live["unknown_plan"]) == (2, 1, 1, 1)
+    assert (live["option_confirmed"], live["option_unsourced"], live["option_inferred"], live["unknown_option"]) == (2, 1, 1, 1)
+
+
+def test_the_expected_trading_day_skips_weekday_market_holidays(monkeypatch):
+    """The morning after a weekday holiday expected the holiday's NAVs, which only the calendar-
+    day funds publish, so the NAV card read about 1% current."""
+    from app import nse_holiday_client
+    from app.sync import staleness
+
+    class FrozenTime(datetime.datetime):
+        @classmethod
+        def utcnow(cls):  # Wed 11 Nov 2026, 10:00 IST
+            return datetime.datetime(2026, 11, 11, 4, 30)
+
+    monkeypatch.setattr(staleness.datetime, "datetime", FrozenTime)
+    monkeypatch.setattr(nse_holiday_client, "cached_calendar", lambda: None)
+    assert staleness.get_latest_expected_trading_date() == datetime.date(2026, 11, 10), "no calendar: weekends only"
+
+    monkeypatch.setattr(nse_holiday_client, "cached_calendar", lambda: {"days": [
+        {"date": "2026-11-10", "trading_closed": True, "settlement_closed": True},   # Diwali-Balipratipada
+        {"date": "2026-11-08", "trading_closed": True, "settlement_closed": False},  # a Sunday: no effect
+    ]})
+    assert staleness.get_latest_expected_trading_date() == datetime.date(2026, 11, 9)
+
+
+def test_a_settlement_only_holiday_is_not_a_fund_business_day(monkeypatch):
+    from app import nse_holiday_client
+    from app.sync import staleness
+
+    class FrozenTime(datetime.datetime):
+        @classmethod
+        def utcnow(cls):  # Fri 20 Feb 2026, 10:00 IST; 19 Feb was a clearing-only holiday
+            return datetime.datetime(2026, 2, 20, 4, 30)
+
+    monkeypatch.setattr(staleness.datetime, "datetime", FrozenTime)
+    monkeypatch.setattr(nse_holiday_client, "cached_calendar", lambda: {"days": [
+        {"date": "2026-02-19", "trading_closed": False, "settlement_closed": True}]})
+    assert staleness.get_latest_expected_trading_date() == datetime.date(2026, 2, 18)

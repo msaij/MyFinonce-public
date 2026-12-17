@@ -16,23 +16,15 @@ from app import portfolio_sim
 class TestXirr:
     def test_closed_form_two_flow_case(self):
         """Invest 100000, receive 110000 365 days later. With exactly two cash
-        flows, XIRR has a closed form: (F/P)^(1/years) - 1, where `years` is
-        xirr()'s own day-count convention (elapsed_days / 365.25, confirmed
-        by reading portfolio_sim.py) -- NOT a round 0.10, since a 365-day
-        (whole calendar year) span is not exactly one 365.25-day "year" (and
-        `datetime.date` can't represent the fractional 0.25 day needed to make
-        it exact -- date arithmetic has no sub-day resolution, so
-        `timedelta(days=365.25)` added to a date silently truncates to 365).
-        Compute the expected rate from the same convention rather than assume
-        a round number, then check the code matches its own documented
-        formula tightly."""
+        flows, XIRR has a closed form: (F/P)^(1/years) - 1, with years =
+        elapsed_days / 365 (Excel's XIRR convention, which CAMS/KFintech and
+        AMC statements follow) -- so exactly 10%, the figure an owner sees on
+        their statement for this cash flow."""
         t0 = datetime.date(2024, 1, 1)
         t1 = t0 + datetime.timedelta(days=365)
-        years = (t1 - t0).days / 365.25
-        expected_rate = (110000.0 / 100000.0) ** (1.0 / years) - 1.0
         rate = portfolio_sim.xirr([(t0, -100000.0), (t1, 110000.0)])
         assert rate is not None
-        assert rate == pytest.approx(expected_rate, abs=1e-9)
+        assert rate == pytest.approx(0.10, abs=1e-9)
 
     def test_no_sign_change_is_unsolvable(self):
         """Two flows that never go negative-then-positive (or vice versa) is not

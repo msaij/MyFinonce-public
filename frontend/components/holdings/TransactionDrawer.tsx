@@ -231,7 +231,14 @@ export function TransactionDrawer({
           </Field>
         )}
 
-        <Field label="Trade date" hint="The date your order was allotted (the NAV date on your statement). A weekend or holiday is allotted at the next business day's NAV and recorded on that day.">
+        <Field
+          label={isDividend ? "Ex-dividend date" : "Trade date"}
+          hint={
+            isDividend
+              ? "The ex-dividend (record) date on your statement, not the day the money arrived: the NAV falls by the dividend on that date, and the 1-day figure adds the dividend back on the same date."
+              : "The date your order was allotted (the NAV date on your statement). A weekend or holiday is allotted at the next business day's NAV and recorded on that day."
+          }
+        >
           <input type="date" className="rounded-lg border px-2 py-1.5 text-sm" style={inputStyle} max={todayIso()} value={form.tradeDate} onChange={(e) => set("tradeDate", e.target.value)} />
         </Field>
 

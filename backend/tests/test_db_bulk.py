@@ -314,40 +314,6 @@ def test_bulk_result_reports_a_rate_without_dividing_by_zero():
 # --- checkpoints -----------------------------------------------------------
 
 
-def test_checkpoints_round_trip(con):
-    bulk.checkpoint_mark(con, "job", "unit-a", "done", rows_written=5)
-    bulk.checkpoint_mark(con, "job", "unit-b", "done", rows_written=7)
-    assert bulk.completed_units(con, "job") == {"unit-a", "unit-b"}
-
-
-def test_failed_units_are_not_treated_as_complete(con):
-    """A failed unit must be retried on the next run, not skipped as though done."""
-    bulk.checkpoint_mark(con, "job", "unit-a", "done")
-    bulk.checkpoint_mark(con, "job", "unit-b", "failed", detail="boom")
-    assert bulk.completed_units(con, "job") == {"unit-a"}
-
-
-def test_remarking_a_unit_replaces_its_state(con):
-    bulk.checkpoint_mark(con, "job", "unit-a", "failed", detail="boom")
-    assert bulk.completed_units(con, "job") == set()
-    bulk.checkpoint_mark(con, "job", "unit-a", "done", rows_written=3)
-    assert bulk.completed_units(con, "job") == {"unit-a"}
-
-
-def test_checkpoints_are_scoped_per_job(con):
-    bulk.checkpoint_mark(con, "job-1", "shared-unit", "done")
-    assert bulk.completed_units(con, "job-2") == set()
-
-
-def test_clear_checkpoints_only_clears_the_named_job(con):
-    bulk.checkpoint_mark(con, "job-1", "u1", "done")
-    bulk.checkpoint_mark(con, "job-1", "u2", "done")
-    bulk.checkpoint_mark(con, "job-2", "u1", "done")
-    assert bulk.clear_checkpoints(con, "job-1") == 2
-    assert bulk.completed_units(con, "job-1") == set()
-    assert bulk.completed_units(con, "job-2") == {"u1"}
-
-
 # --- the property that made this module necessary --------------------------
 
 

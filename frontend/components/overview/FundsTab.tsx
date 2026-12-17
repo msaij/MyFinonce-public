@@ -412,7 +412,7 @@ export function FundsTab({
             <p className="text-xs" style={{ color: "var(--mf-muted)" }}>
               Ranking {rawLeaderRows.length.toLocaleString()} schemes priced across the whole window
               {leadersData.window.first_nav_date ? ` (${formatDate(leadersData.window.first_nav_date)} → ${formatDate(leadersData.window.last_nav_date)})` : ""}. Left out:{" "}
-              {leadersData.excluded_idcw.toLocaleString()} IDCW plans, {leadersData.excluded_partial_window.toLocaleString()} funds that launched or stopped pricing inside the window.
+              {leadersData.excluded_idcw.toLocaleString()} IDCW plans, {leadersData.excluded_partial_window.toLocaleString()} funds that launched, stopped pricing or went over a month without a NAV inside the window.
               {leadersData.excluded_thin_data
                 ? ` ${leadersData.excluded_thin_data.toLocaleString()} ${leadersData.excluded_thin_data === 1 ? "fund has" : "funds have"} fewer than 6 NAVs in it: ranked on return, but with no volatility figure, so not on the quadrant.`
                 : ""}

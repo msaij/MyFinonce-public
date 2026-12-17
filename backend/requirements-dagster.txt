@@ -1,0 +1,14 @@
+# Dagster runs the sync jobs and backfills (see app/orchestration). Only the Dagster image
+# installs this, on top of requirements.txt; the API image does not need it.
+#
+# Pinned exactly, as a set: dagster 1.x and its libraries 0.y release together and must match.
+# 1.13.20, not the newest: picked on 2026-11-22, when 1.13.31 was out, to run a release that
+# had been in use for a couple of months. Upgrade all four together.
+dagster==1.13.20
+dagster-webserver==1.13.20
+dagster-postgres==0.29.20
+dagster-docker==0.29.20
+# Dagster's own storage layer. 2.1 made psycopg 3 the default Postgres driver, which broke
+# Dagster 1.13.20's run storage (orchestration/dagster.yaml also names psycopg2); 2.0.x is
+# what that release was built against. Revisit when upgrading Dagster.
+SQLAlchemy>=2.0,<2.1

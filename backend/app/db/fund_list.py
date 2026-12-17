@@ -13,7 +13,7 @@ from __future__ import annotations
 
 from typing import Any, Dict, List
 
-from app.core.cache import cached
+from app.core.cache import MARKET_DATA_TTL_SECONDS, cached
 from app.db.connection import get_connection
 from app.db.queries import _build_screener_where, format_scheme_display_name
 
@@ -28,11 +28,13 @@ _COLUMNS = (
 _RISK_COLUMNS = ("riskometer", "riskometer_as_of")
 
 
-@cached(ttl=600)
+@cached(ttl=MARKET_DATA_TTL_SECONDS)
 def all_funds(plan_type: str = "All Plans", option_type: str = "All Options") -> List[Dict[str, Any]]:
     """Every scheme in summary_table, active or not, narrowed only by the global plan/option
     filter. The tab searches, filters and sorts the full list in the browser."""
-    where_sql, params = _build_screener_where(plan_type=plan_type, option_type=option_type)
+    # Unclaimed, bonus and legacy plans too: this is the list a scheme is looked up in, and
+    # their names carry their label (summary_table), so they read as what they are.
+    where_sql, params = _build_screener_where(plan_type=plan_type, option_type=option_type, ordinary_only=False)
     sql = f"""
         SELECT {", ".join(f"s.{c}" for c in _COLUMNS)}, {", ".join(f"m.{c}" for c in _RISK_COLUMNS)}
         FROM summary_table s

@@ -15,6 +15,16 @@ const nextConfig = {
   outputFileTracing: false,
   typescript: { ignoreBuildErrors: skipChecks },
   eslint: { ignoreDuringBuilds: skipChecks },
+  experimental: {
+    // How long the /api/* rewrite below waits for the backend. Next's default, 30 s, is
+    // shorter than the backend's own limits: a request may wait up to 120 s for the same
+    // computation already running (backend/app/core/cache.py, _FLIGHT_WAIT_SECONDS) and a
+    // query runs up to 60 s (the pool's statement_timeout, backend/app/db/connection.py).
+    // Cut off first, the proxy dropped the socket and the page read "Internal Server
+    // Error (HTTP 500)" instead of the backend's own answer -- a result, or a 503 saying
+    // the database timed out. Keep this above the sum of those two.
+    proxyTimeout: 200_000,
+  },
   // No page of this app may be framed by another site. The API refuses cross-site
   // requests, but a page framed on someone else's site makes same-origin calls, so a
   // disguised click on "Delete goal" or "Generate SIPs" would otherwise go through.

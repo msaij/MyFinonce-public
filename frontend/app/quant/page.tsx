@@ -81,8 +81,10 @@ function QuantAnalysisContent() {
       bench_mode: benchMode !== BENCH_MODES[0].mode ? benchMode : undefined,
       custom_peer_code: benchMode === CUSTOM_PEER ? customPeerCode : undefined,
       rf: riskFreeRatePct !== DEFAULT_RISK_FREE_PCT ? riskFreeRatePct : undefined,
-      start: start || undefined,
-      end: end || undefined,
+      // No start/end: the header's date picker puts the window in the URL itself (its preset,
+      // or the dates of a custom range). Writing the dates here too turned every reloaded or
+      // bookmarked Quant link into a custom range, app-wide, which stops the window following
+      // new data.
     },
     300,
   );
@@ -91,18 +93,11 @@ function QuantAnalysisContent() {
     setSchemeCodeState(code);
     setFilter(SECTION, "scheme_code", code);
   }
-  function setBenchMode(v: BenchMode) {
-    setBenchModeState(v);
-    setFilter(SECTION, "bench_mode", v);
-  }
-  function setCustomPeerCode(code: number) {
-    setCustomPeerCodeState(code);
-    setFilter(SECTION, "custom_peer_code", code);
-  }
-  function setRiskFreeRatePct(v: number) {
-    setRiskFreeRatePctState(v);
-    setFilter(SECTION, "risk_free_rate_pct", v);
-  }
+  // Only the fund is remembered between visits. The benchmark, peer and risk-free rate live
+  // in the URL; they were also written to the filter store, which nothing read back.
+  const setBenchMode = setBenchModeState;
+  const setCustomPeerCode = setCustomPeerCodeState;
+  const setRiskFreeRatePct = setRiskFreeRatePctState;
 
   const windowReady = !!start && !!end;
   const enabled = windowReady && (benchMode !== CUSTOM_PEER || !!customPeerCode);

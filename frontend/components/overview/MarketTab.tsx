@@ -60,6 +60,24 @@ export function MarketTab({ stats, statsError, start, end, planType, optionType,
   // classes through and drew empty axes.
   const trendDates = useMemo(() => new Set((trend ?? []).map((r) => r.nav_date)).size, [trend]);
 
+  // A class whose first fund came after the window opens starts at 100 on its first day: over
+  // "All Available", from April 2006, Gold & Commodities starts in 2007. Said beside the chart,
+  // so a line starting late does not read as missing data.
+  const lateStarts = useMemo(() => {
+    const first = new Map<string, string>();
+    for (const r of trend ?? []) {
+      const seen = first.get(r["Asset Class"]);
+      if (!seen || r.nav_date < seen) first.set(r["Asset Class"], r.nav_date);
+    }
+    // Against the earliest line, not the window's start: every line can begin a few weeks after
+    // it (a fund counts from its first month-start, and AMFI's history begins on 1 Apr 2006),
+    // which is not a class arriving late. Over a month later is.
+    const firsts = [...first.values()].sort();
+    if (!firsts.length) return [];
+    const cutoff = new Date(new Date(firsts[0] + "T00:00:00Z").getTime() + 31 * 86400000).toISOString().slice(0, 10);
+    return [...first.entries()].filter(([, d]) => d > cutoff).sort((a, b) => a[1].localeCompare(b[1]));
+  }, [trend]);
+
   const horizonKey = HORIZON_OPTIONS[horizonChoice] ?? "30d";
   const assetBarFigure = useMemo(() => {
     const rows = (stats?.asset_dist ?? []).filter((r) => r.asset_class !== "Other");
@@ -127,13 +145,21 @@ export function MarketTab({ stats, statsError, start, end, planType, optionType,
       <Card
         title="How each asset class moved (base = 100)"
         basis="window"
-        about="The average fund in each class, indexed to 100 at the start of the date window: each fund is divided by its own first NAV in the window and those ratios are averaged, so a Rs 3,000 NAV counts the same as a Rs 10 one. The basket is fixed to funds priced when the window opens, so launches and closures do not move the line. Days on which fewer than 60% of a class priced (weekends for most classes; the day overseas funds have not yet reported) are skipped."
+        about="The average fund in each class, indexed to 100 at the start of the date window. Every fund counts once (its Direct plan when all plans are shown), from the first month it was priced at the month's start, funds that have since closed included. Each month every fund is weighted equally, by its NAV relative to its NAV when the month began, so a Rs 3,000 NAV counts the same as a Rs 10 one; months chain on, so a launch joins without a jump and a closure leaves at its last NAV. NAVs are split-adjusted, and a fund-month moving over 10x either way (a figure AMFI got wrong) is left out. Days on which under 60% of a class priced (weekends for most classes; the day overseas funds have not yet reported) are not drawn."
         caption={windowText ? `Growth-type plans, ${windowText}.` : "Growth-type plans over the selected window."}
       >
         <QueryStatus query={trendQ} what="the asset-class trend" />
         {trend ? (
           trendDates >= 2 ? (
-            <PlotlyChart figure={trendFigure} />
+            <>
+              <PlotlyChart figure={trendFigure} />
+              {lateStarts.length > 0 && (
+                <Banner level="info">
+                  {lateStarts.map(([cls, d]) => `${cls} starts on ${formatDate(d)}`).join("; ")}: {lateStarts.length > 1 ? "their" : "its"} first funds came after
+                  this window opens, so {lateStarts.length > 1 ? "those lines begin" : "that line begins"} at 100 on {lateStarts.length > 1 ? "their" : "its"} first day.
+                </Banner>
+              )}
+            </>
           ) : (
             <Banner level="info">Too few NAV dates in this range to draw the lines.</Banner>
           )

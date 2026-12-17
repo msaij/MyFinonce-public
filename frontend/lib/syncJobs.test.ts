@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import type { SyncJobKind, SyncJobRecord } from "@/lib/api/admin";
 
-import { backfillEndBanner, clockSkewText, durationText, lateText, newerRun, nextScheduledRun, serverClockOffsetMs, stalledText, refreshSteps, runLabel, runningForText, triggerText, untilText, whenText } from "./syncJobs";
+import { clockSkewText, durationText, lateText, newerRun, nextScheduledRun, serverClockOffsetMs, stalledText, stepTimesText, refreshSteps, runLabel, runningForText, triggerText, untilText, whenText } from "./syncJobs";
 
 // Uses `ist` (epoch seconds of an IST wall-clock time), declared below; the calls run
 // inside `it`, after the module has finished loading.
@@ -56,6 +56,11 @@ describe("next scheduled run, in IST", () => {
     expect(next.kind).toBe("full");
     expect(next.at).toBe(ist(2026, 9, 30, 0, 5));
   });
+  it("is the morning NAV sync before 10:30", () => {
+    const next = nextScheduledRun(ist(2026, 9, 30, 9, 0) * 1000);
+    expect(next.kind).toBe("nav");
+    expect(next.at).toBe(ist(2026, 9, 30, 10, 30));
+  });
   it("is the full refresh just after midnight IST", () => {
     const next = nextScheduledRun(ist(2026, 9, 30, 0, 1) * 1000);
     expect(next.kind).toBe("full");
@@ -95,7 +100,7 @@ describe("a later NAV or TER sync replaces the refresh's own step", () => {
   const result = {
     ok: true,
     nav: { ok: true, message: "No new NAVs" },
-    splits: { ok: false, reason: "canceling statement due to statement timeout", rows_adjusted: 0 },
+    splits: { ok: false, reason: "canceling statement due to statement timeout", applied: 0, review: 0 },
     ter: { ok: true, message: "Matched 7,993 schemes. 9 of 124 pages could not be fetched" },
   };
   const full = run("full", fullAt, "refresh");
@@ -146,6 +151,14 @@ describe("a later NAV or TER sync replaces the refresh's own step", () => {
     expect(steps[1]).toMatchObject({ key: "rebuild", ok: false, text: "disk full" });
   });
 
+  it("says when the AUM snapshot was kept rather than replaced", () => {
+    const [rv] = refreshSteps({
+      resolve: { ok: true, funds_in_feed: 1200, resolved: 4000, plan_changed: 0, option_changed: 0, riskometer_changed: 0,
+                 snapshot_refused: "the new fund snapshot has 1,200 funds against 2,100 stored" },
+    });
+    expect(rv.text).toContain("AUM snapshot not replaced: the new fund snapshot has 1,200 funds against 2,100 stored");
+  });
+
   it("keys every step, so a failed split repair can be found", () => {
     const steps = refreshSteps(result);
     expect(steps.map((s) => [s.key, s.ok])).toEqual([["nav", true], ["splits", false], ["ter", true]]);
@@ -174,42 +187,6 @@ describe("stalled work and clock drift", () => {
   });
 });
 
-describe("how a finished backfill is described", () => {
-  const at = ist(2026, 11, 9, 2, 0);
-
-  it("only says completed when it was", () => {
-    expect(backfillEndBanner("nav", { outcome: "completed", finished_at: at, records_added: 1200 })).toEqual({
-      level: "info", text: "Backfill completed at 09 Nov, 02:00 IST. Stored 1,200 NAVs.",
-    });
-    expect(backfillEndBanner("nav", { outcome: "stopped", finished_at: at, records_added: 0 })?.level).toBe("warning");
-  });
-
-  it("shows what failed and the last error", () => {
-    const b = backfillEndBanner("nav", {
-      outcome: "failed", finished_at: at, records_added: 5, failed_chunks: 2, last_error: "chunk download failed",
-      splits_error: "statement timeout",
-    })!;
-    expect(b.level).toBe("warning");
-    expect(b.text).toContain("2 chunks failed and will be retried");
-    expect(b.text).toContain("The closing unit-split repair failed: statement timeout");
-    expect(b.text).toContain("Last error: chunk download failed");
-    expect(backfillEndBanner("ter", { outcome: "aborted", finished_at: at, last_error: "db down" })).toEqual({
-      level: "danger", text: "TER backfill aborted at 09 Nov, 02:00 IST. Stored 0 TER records. Last error: db down",
-    });
-  });
-
-  it("flags months stored with pages missing", () => {
-    const b = backfillEndBanner("ter", { outcome: "completed", finished_at: at, records_added: 10, partial_months: 1 })!;
-    expect(b.level).toBe("warning");
-    expect(b.text).toContain("1 month was missing a few pages");
-  });
-
-  it("reads neutrally for a backend that predates outcomes, and says nothing before any run", () => {
-    expect(backfillEndBanner("nav", { finished_at: at, records_added: 3 })?.text).toBe("Backfill ended at 09 Nov, 02:00 IST. Stored 3 NAVs.");
-    expect(backfillEndBanner("nav", { finished_at: null })).toBeNull();
-  });
-});
-
 describe("job times", () => {
   it("are shown in IST and labelled, whatever the browser's zone", () => {
     expect(whenText(Date.UTC(2026, 10, 8, 18, 35) / 1000)).toBe("09 Nov, 00:05 IST");
@@ -222,8 +199,61 @@ describe("job times", () => {
     expect(runningForText(null, 0)).toBe("");
   });
 
-  it("name the scope the split repair scanned", () => {
-    const steps = refreshSteps({ splits: { ok: true, rows_adjusted: 0, scope: "since 2026-09-10" } });
-    expect(steps[0].text).toBe("0 rows adjusted (scanned since 2026-09-10)");
+  it("name the scope the split scan covered, and any split left for review", () => {
+    const steps = refreshSteps({ splits: { ok: true, applied: 0, review: 0, scope: "since 2026-09-10" } });
+    expect(steps[0].text).toBe("0 recorded (scanned since 2026-09-10)");
+    const withReview = refreshSteps({ splits: { ok: true, applied: 1, review: 2, scope: "full history" } });
+    expect(withReview[0].text).toBe("1 recorded, 2 for review (scanned full history)");
+  });
+
+  it("show the asset-class index's rebuild, and a failed one as failed", () => {
+    const ok = refreshSteps({ index: { ok: true, rows: 5134, seconds: 4.4, scope: "from 2026-09-01" } });
+    expect(ok.map((s) => [s.key, s.ok, s.text])).toEqual([["index", true, "5,134 daily levels rebuilt, from 2026-09-01"]]);
+    const failed = refreshSteps({ index: { ok: false, reason: "statement timeout" } });
+    expect(failed.map((s) => [s.key, s.ok, s.text])).toEqual([["index", false, "statement timeout"]]);
+  });
+});
+
+describe("where a job's time went", () => {
+  it("lists each step with its duration, in order", () => {
+    expect(
+      stepTimesText([
+        { step: "Syncing today's NAVs", seconds: 3.2 },
+        { step: "Syncing official TER", seconds: 1010 },
+      ]),
+    ).toBe("Syncing today's NAVs 3 s · Syncing official TER 16 min 50 s");
+  });
+
+  it("says nothing for a record kept before step times were", () => {
+    expect(stepTimesText(undefined)).toBe("");
+  });
+});
+
+describe("TER after the chain", () => {
+  // Since 21 Nov 2026 a full refresh holds no TER step: TER runs as its own job straight after.
+  const at = (h: number, m: number) => ist(2026, 11, 22, h, m);
+  const job = (kind: SyncJobKind, finishedAt: number, message: string, ok = true): SyncJobRecord => ({
+    kind, trigger: "scheduled_00:05", ok, message,
+    started_at: finishedAt - 60, finished_at: finishedAt, elapsed_seconds: 60, result: null,
+  });
+  const result = { ok: true, nav: { ok: true, message: "Stored 812 NAVs" }, audit: { ok: true, summary: { errors: 0, error_rows: 0, warnings: 2 } } };
+
+  it("lists the TER sync that followed, last", () => {
+    const steps = refreshSteps(result, { full: job("full", at(0, 7), "chain"), ter: job("ter", at(0, 24), "Matched 8,947 schemes") });
+    const last = steps[steps.length - 1];
+    expect([last.key, last.text, last.followed]).toEqual(["ter", "Matched 8,947 schemes", true]);
+    expect(last.own).toBeUndefined();
+  });
+
+  it("lists no TER step while it has not run since the refresh", () => {
+    const steps = refreshSteps(result, { full: job("full", at(0, 7), "chain"), ter: job("ter", at(0, 2), "yesterday's") });
+    expect(steps.some((s) => s.key === "ter")).toBe(false);
+  });
+});
+
+describe("durations", () => {
+  it("states hours for long runs instead of hundreds of minutes", () => {
+    expect(durationText(312 * 60 + 5)).toBe("5 h 12 min");
+    expect(durationText(59 * 60 + 5)).toBe("59 min 5 s");
   });
 });

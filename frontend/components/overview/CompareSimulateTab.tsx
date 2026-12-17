@@ -5,14 +5,14 @@
  *  address now redirects here with its funds and settings. */
 
 import { useState } from "react";
-import { useQuery, useQueries, keepPreviousData } from "@tanstack/react-query";
+import { useQueries } from "@tanstack/react-query";
 import { useSearchParams } from "next/navigation";
 
 import { BacktestPanel } from "@/components/compare/BacktestPanel";
 import { CompareTab } from "@/components/compare/CompareTab";
 import { Banner } from "@/components/shared/Banner";
 import { SearchCombobox } from "@/components/shared/SearchCombobox";
-import { getNavHistory, getSchemeProfile } from "@/lib/api/schemes";
+import { getSchemeProfile } from "@/lib/api/schemes";
 import { useUrlSync } from "@/lib/hooks";
 import type { CompareSubTab } from "@/lib/overview";
 import { useFilterStore } from "@/lib/stores/filters";
@@ -100,12 +100,11 @@ export function CompareSimulateTab({
   const profiles = profileQueries.map((q) => q.data).filter((p): p is NonNullable<typeof p> => !!p);
   const schemeNames = new Map(profiles.map((p) => [p.scheme_code, p.display_name ?? p.scheme_name]));
 
-  const { data: navHistory } = useQuery({
-    queryKey: ["compare-nav", selectedCodes, start, end],
-    queryFn: ({ signal }) => getNavHistory(selectedCodes, start || undefined, end || undefined, signal),
-    enabled: selectedCodes.length > 0 && !!start && !!end,
-    placeholderData: keepPreviousData,
-  });
+  // No NAV history is fetched here. This tab used to download every selected fund's NAVs for
+  // the window only to decide whether to show the sub-tabs, and showed nothing at all, not
+  // even an error, when that request failed. Each sub-tab loads its own data and says when
+  // the window holds none (Compare: "None of the selected funds has two or more NAVs in this
+  // window"; Backtest: "No historical NAV records for any selected fund").
 
   // The funds and amount go in the URL for sharing while this tab is open, and come out when
   // another tab opens (the filter store keeps them). The Overview syncs `tab` and `subTab`;
@@ -162,10 +161,6 @@ export function CompareSimulateTab({
       {selectedCodes.length === 0 ? (
         <div className="mt-6">
           <Banner level="info">Please select at least 1 fund from the dropdown above to compare or simulate.</Banner>
-        </div>
-      ) : !navHistory ? null : navHistory.length === 0 ? (
-        <div className="mt-6">
-          <Banner level="warning">No historical NAV records for any selected fund in this time window. Widen the time horizon, or pick different funds.</Banner>
         </div>
       ) : (
         <>

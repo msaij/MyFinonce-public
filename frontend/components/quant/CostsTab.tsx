@@ -4,6 +4,7 @@ import { FeeDragPanel } from "@/components/quant/FeeDragPanel";
 import { StatCard } from "@/components/shared/StatCard";
 import type { QuantAnalysisResult } from "@/lib/api/quant";
 import { formatSignedPct, toneOf } from "@/lib/format";
+import { formatTer } from "@/lib/holdings";
 
 /** What the fund costs and what that cost takes away: its expense ratio, alpha before and
  *  after it, and the Direct plan against the Regular plan over 1 to 10 years. */
@@ -15,7 +16,7 @@ export function CostsTab({ result, feeDrag, loading }: { result: QuantAnalysisRe
       <div className="grid grid-cols-2 gap-4 md:grid-cols-3">
         <StatCard
           title="Expense ratio"
-          value={profile.expense_ratio != null ? `${profile.expense_ratio.toFixed(2)}%` : "N/A"}
+          value={profile.expense_ratio != null ? `${formatTer(profile.expense_ratio)}%` : "N/A"}
           sub={profile.ter_status === "official" ? "Official, charged every year" : "Not officially disclosed"}
         />
         <StatCard

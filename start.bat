@@ -14,7 +14,7 @@ echo ========================================================
 echo App URL       : http://localhost:3000
 echo API           : http://localhost:8000 (FastAPI, /api/health)
 echo Database      : PostgreSQL 16 (compose project indian-mutual-funds)
-echo Frontend rebuild after UI changes: docker compose up -d --build frontend
+echo After UI changes: powershell -File scripts\dev.ps1 frontend   (backend changes: ... backend)
 echo AMFI Schemes  : growing daily via official AMFI sync
 echo ========================================================
 echo.

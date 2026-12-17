@@ -119,6 +119,18 @@ export function composition(text: string, price: number | null): Composition {
   };
 }
 
+/** Lots an individual must apply for. An SME issue's bid table says so in its category label
+ *  ("Individual Investors (IND category bidding for 2 Lots)"); before bidding opens there is no
+ *  table yet, and SEBI's SME rule -- at least two lots for an individual -- stands in. One lot
+ *  on the mainboard. The tile used to show one lot for SME issues: half the real minimum. */
+export function minimumLots(d: NseIssueDetail, sme: boolean): { lots: number; stated: boolean } {
+  for (const r of [...d.bid_details_consolidated, ...d.bid_details_nse]) {
+    const m = r.category?.match(/individual investors\s*\(ind category bidding for (\d+) lots?\)/i);
+    if (m) return { lots: Number(m[1]), stated: true };
+  }
+  return { lots: sme ? 2 : 1, stated: false };
+}
+
 const info = (d: NseIssueDetail, ...titles: RegExp[]) => {
   for (const t of titles) {
     const hit = d.issue_info.find((i) => i.title && t.test(i.title));
@@ -175,6 +187,12 @@ function demandTone(v: number | null, strong: number, ok: number): Tone {
   return v < 1 ? "neg" : "warn";
 }
 
+/** Overall subscription [strong, healthy] for the verdict. SME issues are routinely bid many
+ *  times over -- a small float and large lots -- so the same multiple says less there; these
+ *  are judgement calls, kept in one place to tune. */
+const MAINBOARD_OVERALL_TIMES: [number, number] = [20, 5];
+const SME_OVERALL_TIMES: [number, number] = [100, 25];
+
 const demandWord = (v: number | null) => (v == null ? "Not published" : v >= 10 ? "Strong" : v >= 3 ? "Healthy" : v >= 1 ? "Just covered" : "Not yet covered");
 
 // --- the read -----------------------------------------------------------------------------
@@ -229,13 +247,13 @@ export function ipoSignals(d: NseIssueDetail, ctx: IssueContext, today: string =
     const reasons: string[] = [];
     let score = 0;
     const early = stage === "open";
-    const add = (v: number | null, name: string, strong: number, ok: number) => {
+    const add = (v: number | null, name: string, strong: number, ok: number, weight = 1) => {
       if (v == null) return;
       if (v >= strong) {
-        score += 2;
+        score += 2 * weight;
         reasons.push(`${name} ${x(v)}: strong`);
       } else if (v >= ok) {
-        score += 1;
+        score += weight;
         reasons.push(`${name} ${x(v)}: healthy`);
       } else if (v < 1 && !early) {
         score -= 2;
@@ -244,9 +262,19 @@ export function ipoSignals(d: NseIssueDetail, ctx: IssueContext, today: string =
         reasons.push(`${name} ${x(v)}: soft${early ? " so far" : ""}`);
       }
     };
-    add(qib, "Institutions (QIB)", 10, 3);
-    add(nii, "HNIs (NII)", 10, 3);
-    add(overall, "Overall", 20, 5);
+    if (qib == null && nii == null) {
+      // NSE publishes no QIB or HNI figures (an SME issue): the overall multiple is all there
+      // is, so it carries the weight the three figures share on a mainboard issue. Scored on
+      // its own as before, an SME issue could reach 1 at most (2, less 1 for being SME) and
+      // read "Consider skipping" however hard it was bid: Watrana Rentals at 49.32x, 2026-11-23.
+      const [strong, ok] = sme ? SME_OVERALL_TIMES : MAINBOARD_OVERALL_TIMES;
+      add(overall, "Overall", strong, ok, 3);
+      reasons.push("NSE publishes no institution or HNI figures for this issue, so overall demand decides the read");
+    } else {
+      add(qib, "Institutions (QIB)", 10, 3);
+      add(nii, "HNIs (NII)", 10, 3);
+      add(overall, "Overall", ...MAINBOARD_OVERALL_TIMES);
+    }
     if (sme) score -= 1;
     if (ofsShare != null && ofsShare >= 0.999) score -= 1;
     if (early && qib != null && qib < 1) reasons.push("Institutions usually bid on the last day");
@@ -345,13 +373,19 @@ export function ipoSignals(d: NseIssueDetail, ctx: IssueContext, today: string =
     tone: ofsShare == null ? "neutral" : ofsShare >= 0.999 ? "neg" : ofsShare >= 0.5 ? "warn" : "neutral",
     about: "A fresh issue raises money for the company to grow or repay debt. An offer for sale (OFS) only pays existing shareholders (promoters, private-equity funds) who are selling. A large OFS share is not bad by itself, but it means insiders are taking money off the table.",
   });
+  const minLots = minimumLots(d, sme);
+  const minShares = lot ? lot * minLots.lots : null;
   tiles.push({
     label: "Minimum application",
-    value: lot && price ? `Rs ${(lot * price).toLocaleString("en-IN")}` : "-",
-    sub: lot && price ? `${lot.toLocaleString("en-IN")} shares × Rs ${price.toLocaleString("en-IN")}` : "Lot or price not published",
+    value: minShares && price ? `Rs ${(minShares * price).toLocaleString("en-IN")}` : "-",
+    sub: minShares && price
+      ? `${minLots.lots > 1 ? `${minLots.lots} lots of ${lot!.toLocaleString("en-IN")} = ` : ""}${minShares.toLocaleString("en-IN")} shares × Rs ${price.toLocaleString("en-IN")}`
+      : "Lot or price not published",
     tone: "neutral",
     about: sme
-      ? "One lot at the top of the price band. SME lots are large; check the prospectus for how many lots an individual must apply for."
+      ? minLots.stated
+        ? `The least an individual can apply for: ${minLots.lots} lots at the top of the price band, as NSE's bid table states for this issue.`
+        : "The least an individual can apply for: two lots at the top of the price band, SEBI's minimum for an SME issue (NSE states it in the bid table once bidding opens)."
       : "One lot at the top of the price band: the least you can apply for. Retail applicants may bid up to Rs 2 lakh; bidding at cut-off means you accept whatever final price is set.",
   });
   tiles.push({

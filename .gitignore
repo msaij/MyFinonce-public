@@ -33,4 +33,5 @@ grill-report-*.md
 myfinonce-holdings-backup*.json
 *holdings*backup*.json
 holdings-*-transactions.csv
+holdings-backups/
 .env

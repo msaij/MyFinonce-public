@@ -49,7 +49,7 @@ import datetime
 import logging
 import threading
 import time
-from typing import Any, Optional, Sequence
+from typing import Any, Callable, Optional, Sequence
 
 import numpy as np
 import pandas as pd
@@ -78,33 +78,179 @@ POOL_TIMEOUT_SECONDS = 45.0
 _POOL: Optional[ConnectionPool] = None
 _POOL_LOCK = threading.Lock()
 
-# Serializes every DB *write* path (daily sync, backfill chunks,
-# summary-table rebuild) so the background sync daemon's scheduled runs can never
-# race a manual "Sync Now" / "Recompute" click, or each other. Reentrant so a
-# writer that itself calls refresh_summary_table() (which also takes this lock)
-# doesn't deadlock on itself.
-#
-# Under SQLite this was load-bearing: SQLite allows exactly one writer. Under
-# Postgres it is NOT required for correctness -- MVCC handles concurrent writers
-# fine. It is kept on purpose for two reasons that still apply: it gives the
-# app's own jobs a defined order (a summary-table rebuild sees a settled dataset
-# rather than one mid-ingest), and it removes any chance of two bulk upserts
-# touching the same rows in opposite orders and deadlocking, which Postgres would
-# resolve by killing one of them.
-WRITE_LOCK = threading.RLock()
+#: The advisory-lock key every writer of the app's data takes. Arbitrary, but fixed: a
+#: process on an older or newer version of the code must take the same one.
+WRITE_LOCK_KEY = 7_204_311_001
+#: A wait longer than this for another process's write is logged, so a slow sync can be
+#: told apart from one stuck behind a backfill merge.
+WRITE_LOCK_LOG_WAIT_SECONDS = 5.0
+
+
+class DatabaseWriteLock:
+    """Serializes every DB *write* path (daily sync, backfill chunks, summary-table rebuild)
+    so no two writers of the app's data ever run at once -- across processes, not only
+    threads. Used exactly like the threading.RLock it replaced: `with WRITE_LOCK:`.
+
+    Why it exists at all: Postgres's MVCC does not need it for correctness. It is kept for
+    two reasons that still apply: it gives the app's jobs a defined order (a summary-table
+    rebuild sees a settled dataset rather than one mid-ingest), and it removes any chance of
+    two bulk upserts touching the same rows in opposite orders and deadlocking, which
+    Postgres would resolve by killing one of them.
+
+    Why it is a database lock: it used to be a threading.RLock, which only orders threads of
+    the one backend process. Jobs that run in their own process (Dagster runs, each in its
+    own container) write the same tables, so the order has to be kept where every process
+    can see it. A Postgres session-level advisory lock on a connection of its own does that,
+    and a process that dies holding it -- a killed container -- loses its connection, and
+    Postgres releases the lock with it, so a crash can never leave writes locked out.
+
+    Within a process, an in-process RLock comes first: threads queue there, so at most one
+    thread per process waits on the database, and the lock stays reentrant -- a writer that
+    calls refresh_summary_table() (which takes it too) does not deadlock on itself. Only the
+    outermost acquire takes the advisory lock, and only the matching release gives it up.
+
+    Advisory locks belong to one database, so the test suite's database never contends
+    with the live one, even on the same server."""
+
+    def __init__(self, key: int = WRITE_LOCK_KEY):
+        self._key = key
+        self._local = threading.RLock()
+        self._depth = 0  # changed only while holding _local
+        self._conn: Optional[psycopg.Connection] = None
+
+    def _connect(self) -> psycopg.Connection:
+        # Its own connection, not the pool's: the lock is held for as long as a write takes
+        # (a full split scan is up to 15 minutes), so it must not occupy a pooled connection,
+        # and the pool's 60 s statement_timeout would cut the wait for another process short.
+        return psycopg.connect(
+            DATABASE_URL,
+            autocommit=True,
+            options="-c statement_timeout=0",
+            application_name="myfinonce-write-lock",
+        )
+
+    def acquire(self) -> bool:
+        self._local.acquire()
+        if self._depth == 0:
+            try:
+                conn = self._connect()
+                try:
+                    took = conn.execute("SELECT pg_try_advisory_lock(%s)", (self._key,)).fetchone()[0]
+                    if not took:
+                        started = time.monotonic()
+                        conn.execute("SELECT pg_advisory_lock(%s)", (self._key,))
+                        waited = time.monotonic() - started
+                        if waited >= WRITE_LOCK_LOG_WAIT_SECONDS:
+                            logger.info(f"Waited {waited:.0f}s for another process's write to finish.")
+                except BaseException:
+                    conn.close()
+                    raise
+                self._conn = conn
+            except BaseException:
+                self._local.release()
+                raise
+        self._depth += 1
+        return True
+
+    def release(self) -> None:
+        if self._depth <= 0:
+            raise RuntimeError("release of a WRITE_LOCK that is not held")
+        self._depth -= 1
+        if self._depth == 0:
+            conn, self._conn = self._conn, None
+            try:
+                if conn is not None:
+                    conn.execute("SELECT pg_advisory_unlock(%s)", (self._key,))
+            except Exception:
+                # Closing the connection below releases it anyway.
+                logger.warning("Could not release the write lock explicitly; closing its connection does.", exc_info=True)
+            finally:
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+        self._local.release()
+
+    def __enter__(self) -> "DatabaseWriteLock":
+        self.acquire()
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.release()
+
+
+WRITE_LOCK = DatabaseWriteLock()
+
+# --- Data version: "the data changed", shared by every process ---------------------------
+# The API caches market data for up to a day and drops it all when the data changes. That
+# used to be known only to the process that wrote: fine while the API was the only writer,
+# but a Dagster run writes from a container of its own, and the API would have served
+# pre-sync results for a day. So the change is counted in the database (sync_meta), where
+# every process sees it: a writer bumps the stored count, and the API's watcher (below)
+# notices a bump made anywhere else, clears its caches and moves its own version on.
+
+#: The sync_meta row holding the shared count of data changes.
+DATA_VERSION_KEY = "data_version"
+#: How often the API looks for a change made by another process. A cheap primary-key read.
+DATA_VERSION_POLL_SECONDS = 5.0
 
 _DATA_VERSION = 0
+#: The stored count as this process last saw it: by its own bump, or by the watcher.
+_STORED_SEEN: Optional[int] = None
 _DATA_VERSION_LOCK = threading.Lock()
+
+
+def _read_stored_version() -> Optional[int]:
+    """The shared count (0 before the first bump). Raises when it cannot be read."""
+    con = get_connection()
+    try:
+        row = con.execute("SELECT value FROM sync_meta WHERE key = %s", (DATA_VERSION_KEY,)).fetchone()
+    finally:
+        con.close()
+    return int(row[0]) if row and row[0] is not None else 0
+
+
+def _bump_stored_version() -> Optional[int]:
+    """Adds one to the shared count and returns it; None when it cannot (logged)."""
+    try:
+        con = get_connection()
+        try:
+            row = con.execute(
+                """INSERT INTO sync_meta (key, value) VALUES (%s, '1')
+                   ON CONFLICT (key) DO UPDATE
+                   SET value = (COALESCE(NULLIF(sync_meta.value, ''), '0')::bigint + 1)::text
+                   RETURNING value""",
+                (DATA_VERSION_KEY,),
+            ).fetchone()
+        finally:
+            con.close()
+        return int(row[0])
+    except Exception as e:
+        # The local caches are still cleared; only other processes miss this one change.
+        logger.warning(f"Could not record the data change for other processes: {e}")
+        return None
+
+
+def _advance_local_version(stored: Optional[int]) -> int:
+    """Moves this process's version on. Called with _DATA_VERSION_LOCK held."""
+    global _DATA_VERSION, _STORED_SEEN
+    if stored is not None:
+        _STORED_SEEN = stored
+    # Always forward, by at least one: open pages refetch when the number changes, and a
+    # number that went back could match one they already hold.
+    _DATA_VERSION = max(_DATA_VERSION + 1, stored or 0)
+    return _DATA_VERSION
 
 
 def bump_data_version() -> int:
     """Marks the dataset as changed: bumps the version open UI sessions poll for
-    (see /api/meta/status), and clears every cached query result app-wide so
-    the next query re-reads the DB instead of serving pre-sync results."""
-    global _DATA_VERSION
+    (see /api/meta/status), records the change where other processes see it, and clears
+    every cached query result in this process so the next query re-reads the DB instead of
+    serving pre-sync results. Other processes clear theirs when their watcher sees it."""
+    stored = _bump_stored_version()
     with _DATA_VERSION_LOCK:
-        _DATA_VERSION += 1
-        version = _DATA_VERSION
+        version = _advance_local_version(stored)
     try:
         clear_all_caches()
     except Exception:
@@ -113,8 +259,90 @@ def bump_data_version() -> int:
 
 
 def get_data_version() -> int:
+    """This process's version: a plain read, cheap enough for every request's access line."""
     with _DATA_VERSION_LOCK:
         return _DATA_VERSION
+
+
+def check_for_outside_data_change() -> bool:
+    """One look at the shared count. When another process changed the data since this one
+    last looked, clears this process's caches, moves its version on, and returns True.
+    The first look only takes note: a fresh process has nothing cached from before."""
+    try:
+        stored = _read_stored_version()
+    except Exception:
+        return False
+    if stored is None:
+        return False
+    with _DATA_VERSION_LOCK:
+        if _STORED_SEEN is None:
+            _advance_seen_only(stored)
+            return False
+        if stored == _STORED_SEEN:
+            return False
+        _advance_local_version(stored)
+    try:
+        clear_all_caches()
+    except Exception:
+        logger.exception("Clearing the caches after an outside data change failed")
+    return True
+
+
+def _advance_seen_only(stored: int) -> None:
+    """Records the shared count without counting it as a change. Lock held."""
+    global _STORED_SEEN
+    _STORED_SEEN = stored
+
+
+_WATCHER: Optional[threading.Thread] = None
+_WATCHER_STOP = threading.Event()
+
+
+#: Called after each look, with whether it saw an outside change. Registered by the API
+#: (app.sync.jobs warms its pages once the change is done), so this module needs no import
+#: of the layers above it.
+_WATCH_HOOKS: list = []
+
+
+def _watch_data_version(interval: float) -> None:
+    while not _WATCHER_STOP.wait(interval):
+        try:
+            changed = check_for_outside_data_change()
+            if changed:
+                logger.info("Data changed in another process (a Dagster run): caches cleared.")
+        except Exception:
+            logger.exception("The data-version watcher failed one look; it keeps watching")
+            continue
+        for hook in list(_WATCH_HOOKS):
+            try:
+                hook(changed)
+            except Exception:
+                logger.exception("A data-version watcher hook failed")
+
+
+def start_data_version_watcher(interval: float = DATA_VERSION_POLL_SECONDS,
+                               on_tick: Optional[Callable[[bool], None]] = None) -> None:
+    """Starts the API's watcher for data changes made by other processes. Idempotent.
+    Only the long-lived API process needs one: a Dagster run starts with empty caches.
+    `on_tick(changed)` runs after each look."""
+    global _WATCHER
+    if on_tick is not None and on_tick not in _WATCH_HOOKS:
+        _WATCH_HOOKS.append(on_tick)
+    if _WATCHER is not None and _WATCHER.is_alive():
+        return
+    _WATCHER_STOP.clear()
+    check_for_outside_data_change()  # take note of the count as it stands
+    _WATCHER = threading.Thread(target=_watch_data_version, args=(interval,), daemon=True,
+                                name="data_version_watcher")
+    _WATCHER.start()
+
+
+def stop_data_version_watcher() -> None:
+    global _WATCHER
+    _WATCHER_STOP.set()
+    if _WATCHER is not None:
+        _WATCHER.join(timeout=10)
+    _WATCHER = None
 
 
 def _reset_session(conn: psycopg.Connection) -> None:

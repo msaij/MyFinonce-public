@@ -13,11 +13,11 @@ Three jobs, each built on something that already exists rather than new math:
 3. **Value** positions against the latest AMFI NAV, with XIRR from
    portfolio_sim.xirr -- the same solver Compare & Simulate already uses.
 
-Unit splits: nav_history is split-adjusted in place (queries.normalize_nav_splits)
-and keeps no record of when a split happened. A statement NAV typed for a date
-before a split is therefore on a different scale than our stored NAV for that
-date -- and so is an auto-filled NAV once a split AMFI publishes LATER has
-back-adjusted the history it was read from. `split_scale` detects either from the
+Unit splits: NAVs are read split-adjusted (the nav_adjusted view over AMFI's nav_history,
+with each split recorded in nav_split_events). A statement NAV typed for a date
+before a split is therefore on a different scale than the adjusted NAV for that
+date -- and so is an auto-filled NAV once a split AMFI publishes LATER is recorded and
+adjusts the history it was read from. `split_scale` detects either from the
 ratio itself and rescales the units, so value = units x today's NAV stays right.
 """
 
@@ -165,7 +165,7 @@ def with_split_scales(txns: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
 
     Every row is checked against AMFI's NAV for its date, not only the typed ones. An
     auto-filled NAV was on AMFI's scale when it was entered, but a split AMFI publishes
-    later back-adjusts every earlier NAV in nav_history, leaving the row's NAV and units on
+    later adjusts every earlier NAV read from nav_adjusted, leaving the row's NAV and units on
     the old scale: after a 10:1 split its value would read a tenth of the truth. The ratio
     to today's history is then a clean split factor, and the units are rescaled exactly as
     for a pre-split statement NAV."""
@@ -652,7 +652,7 @@ def ledger_errors(results: Dict[int, ledger.LedgerResult], txns: Sequence[Dict[s
 
 
 def _position_row(pos: ledger.Position, info: Dict[str, Any], portfolio_ids: List[int], split_adjusted: bool,
-                  units_new_today: Decimal = Decimal(0)) -> Dict[str, Any]:
+                  units_new_today: Decimal = Decimal(0), day_dividend: float = 0.0) -> Dict[str, Any]:
     units = float(pos.units) if not pos.is_closed else 0.0
     nav = info.get("latest_nav")
     nav = float(nav) if nav is not None and nav == nav else None
@@ -672,6 +672,12 @@ def _position_row(pos: ledger.Position, info: Dict[str, Any], portfolio_ids: Lis
     prev_nav = float(prev_nav) if prev_nav is not None and prev_nav == prev_nav else None
     units_then = units - float(units_new_today)
     day_change = units_then * (nav - prev_nav) if (units_then and nav is not None and prev_nav is not None) else 0.0
+    # A dividend paid inside the move: the NAV fell by it on the ex-date, and the holder got it
+    # back as cash (payout) or as new units (reinvestment). Counted, the move is the holding's
+    # total return; left out, every ex-date read as a loss of the whole dividend (an IDCW fund
+    # paying Rs 2 a unit on a +0.5% day showed -9.5%).
+    if day_dividend and units_then and nav is not None and prev_nav is not None:
+        day_change += day_dividend
     # What those units were worth at the previous close: the base the 1-day tile's
     # percentage is taken on, summed across funds.
     day_base = units_then * prev_nav if (units_then and nav is not None and prev_nav is not None) else 0.0
@@ -1002,15 +1008,64 @@ def _allotted_at_latest(t: Dict[str, Any], info: Dict[str, Any]) -> bool:
     return trade >= latest
 
 
+def cap_meta_to_today(meta: Dict[int, Dict[str, Any]]) -> Dict[int, Dict[str, Any]]:
+    """Each fund valued at its NAV as of today, never a NAV dated later.
+
+    About a hundred liquid and overnight funds publish Saturday's and Sunday's NAVs on Friday.
+    Read as they stand, the Holdings page valued them two days ahead on a Friday night and
+    showed their Saturday-to-Sunday accrual as the day's move, with a date after today on the
+    tile. Such a fund falls back to its last NAV on or before today and the one before it; the
+    rest of the app does the same with its market date (db/freshness.py). From Saturday on,
+    Saturday's NAV is today's and nothing changes."""
+    today = _today()
+    ahead = [c for c, m in meta.items() if (_as_date(m.get("latest_date")) or today) > today]
+    if not ahead:
+        return meta
+    asof = hdb.last_navs_on_or_before(ahead, today, 2)
+    out = dict(meta)
+    for code in ahead:
+        pts = asof.get(code, [])
+        if not pts:
+            continue
+        out[code] = {**meta[code], "latest_date": pts[0][0], "latest_nav": pts[0][1],
+                     "nav_1d_ago": pts[1][1] if len(pts) > 1 else None}
+    return out
+
+
+def _dividends_in_latest_move(txns: Sequence[Dict[str, Any]], meta: Dict[int, Dict[str, Any]],
+                              prev_dates: Dict[int, datetime.date]) -> Dict[int, float]:
+    """Rupees of dividend each fund paid inside its latest NAV move, which the 1D figure adds
+    back to the NAV's fall on the ex-date.
+
+    A reinvestment counts when its units were allotted at the latest NAV -- the ex-date NAV
+    they are always allotted at. A payout carries no NAV, so it counts when its date falls
+    inside the move (after the previous NAV, up to the latest): exact when the owner records
+    the ex-dividend date, as the form asks; a payout recorded on its later payment date counts
+    in the move that contains that date instead."""
+    out: Dict[int, float] = defaultdict(float)
+    for t in txns:
+        code = int(t["scheme_code"])
+        info = meta.get(code, {})
+        if t["txn_type"] == "DIVIDEND_REINVEST":
+            if _allotted_at_latest(t, info):
+                out[code] += float(t["amount"] or 0)
+        elif t["txn_type"] == "DIVIDEND_PAYOUT":
+            latest, prev, trade = _as_date(info.get("latest_date")), prev_dates.get(code), _as_date(t["trade_date"])
+            if latest and prev and trade and prev < trade <= latest:
+                out[code] += float(t["amount"] or 0)
+    return dict(out)
+
+
 def summary(pid: str) -> Dict[str, Any]:
     """Positions and KPIs for a view. Cached per (view, ledger version, market-data
     version), so the several analytics that start from it in one request share it.
     Treat the result as read-only."""
-    return _summary_cached(view_key(pid), ledger_version(), get_data_version())
+    # Today in the key: valuation stops at today (cap_meta_to_today), so midnight changes the answer.
+    return _summary_cached(view_key(pid), ledger_version(), get_data_version(), _today())
 
 
 @cached(ttl=600, maxsize=64)
-def _summary_cached(key: str, _ledger_v: int, _data_v: int) -> Dict[str, Any]:
+def _summary_cached(key: str, _ledger_v: int, _data_v: int, _day: datetime.date) -> Dict[str, Any]:
     portfolio_ids = resolve_portfolio_ids(key)
     results, txns = replay_view(portfolio_ids)
     errors = ledger_errors(results, txns)
@@ -1025,7 +1080,7 @@ def _summary_cached(key: str, _ledger_v: int, _data_v: int) -> Dict[str, Any]:
         for code, pos in res.positions.items():
             by_code[code].append(pos)
             held_in[code].append(pid_i)
-    meta = hdb.scheme_meta(list(by_code))
+    meta = cap_meta_to_today(hdb.scheme_meta(list(by_code)))
     split_codes = {int(t["scheme_code"]) for t in txns if t["units_scale"] != 1}
     # Net units allotted AT each fund's latest NAV: not yet held for its latest move.
     units_new_today: Dict[int, Decimal] = defaultdict(Decimal)
@@ -1034,16 +1089,26 @@ def _summary_cached(key: str, _ledger_v: int, _data_v: int) -> Dict[str, Any]:
         if _allotted_at_latest(t, meta.get(code, {})):
             units_new_today[code] += ledger.unit_sign(t["txn_type"]) * ledger.effective_units(t)
     from app.services import holdings_analytics as ha  # local: ha imports this module
+    # Where each fund's 1D move starts: it spans several days after a holiday or a skipped NAV.
+    prev_dates = hdb.previous_nav_dates({code: _as_date(meta.get(code, {}).get("latest_date")) for code in by_code})
+    day_dividends = _dividends_in_latest_move(txns, meta, prev_dates)
     positions = [
         _position_row(ledger.merge_positions(parts), meta.get(code, {}), held_in[code], code in split_codes,
-                      units_new_today[code])
+                      units_new_today[code], day_dividends.get(code, 0.0))
         for code, parts in by_code.items()
     ]
-    # Where each fund's 1D move starts: it spans several days after a holiday or a skipped NAV.
-    prev_dates = hdb.previous_nav_dates({p["scheme_code"]: _as_date(p.get("latest_date")) for p in positions})
+    # How many market days each fund's latest move spans: 1 for an ordinary move (Friday to
+    # Monday included), more when the fund skipped NAVs it should have published or publishes
+    # weekly. The table marks only those; calendar days marked every Monday's equity move
+    # "3 days" and a liquid fund's weekend nothing worth saying.
+    spans = [(prev_dates.get(p["scheme_code"]), _as_date(p.get("latest_date"))) for p in positions]
+    spans = [(a, b) for a, b in spans if a and b]
+    mdays = hdb.market_days(min(a for a, _ in spans), max(b for _, b in spans)) if spans else []
     for p in positions:
         p["asset_class"] = ha.classify(p.get("category"), p.get("broad_category"), p.get("scheme_name"))
         p["prev_nav_date"] = prev_dates.get(p["scheme_code"])
+        a, b = p["prev_nav_date"], _as_date(p.get("latest_date"))
+        p["move_market_days"] = sum(1 for x in mdays if a < x <= b) if (a and b) else None
 
     open_pos = [p for p in positions if not p["is_closed"]]
     priced = [p for p in open_pos if not p["flags"]["unpriced"]]
@@ -1236,35 +1301,36 @@ def export_csv(pid: str) -> str:
 
 BACKUP_FORMAT = "myfinonce-holdings-backup"
 BACKUP_VERSION = 1
-#: After this many days the page asks for a fresh backup, once the data has changed since.
-BACKUP_REMIND_DAYS = 7
 
 
 def backup() -> Dict[str, Any]:
-    out = {
+    """The whole ledger as one JSON document, read from one snapshot. The Download backup
+    button and the automatic backups (services/holdings_autobackup.py) both write this."""
+    return {
         "format": BACKUP_FORMAT,
         "version": BACKUP_VERSION,
         "exported_at": datetime.datetime.now().isoformat(timespec="seconds"),
         **{table: [to_json(r) for r in rows] for table, rows in hdb.dump_all().items()},
     }
-    hdb.record_backup(datetime.datetime.now(datetime.timezone.utc))
-    return out
 
 
 def backup_status() -> Dict[str, Any]:
-    """When the ledger was last downloaded, and whether it changed since: the ledger lives
-    only in the database volume, so the page asks for a backup when one is due."""
-    s = hdb.backup_status()
-    last, changed = s["last_backup_at"], s["last_change_at"]
-    now = datetime.datetime.now(datetime.timezone.utc)
-    days = (now - last).total_seconds() / 86400.0 if last else None
-    changed_since = changed is not None and (last is None or changed > last)
+    """What the automatic backup last did, for the Holdings page to show. Nothing here asks
+    the owner to act: backups are taken automatically, and only a failing one is news."""
+    from app.core.config import settings
+
+    state = hdb.auto_backup_state()
+    last = datetime.datetime.fromisoformat(state["at"]) if state.get("at") else None
+    changed = hdb.last_ledger_change()
     return {
+        "automatic": settings.enable_holdings_autobackup,
+        "folder": settings.holdings_backup_host_dir or settings.holdings_backup_dir,
+        "every_minutes": max(1, round(settings.holdings_backup_every_s / 60)),
         "last_backup_at": last.isoformat() if last else None,
-        "days_since_backup": days,
-        "changed_since_backup": changed_since,
-        "backup_due": changed_since and (days is None or days >= BACKUP_REMIND_DAYS),
-        "remind_after_days": BACKUP_REMIND_DAYS,
+        "last_file": state.get("file"),
+        "changed_since_backup": changed is not None and (last is None or changed > last),
+        "error": state.get("error"),
+        "error_at": state.get("error_at"),
     }
 
 

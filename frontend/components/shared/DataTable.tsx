@@ -617,7 +617,7 @@ export function DataTable({
                   }
                   className={`px-3 py-2.5 text-left text-xs font-bold uppercase tracking-wider transition-colors select-none ${
                     isSortable
-                      ? "cursor-pointer group hover:bg-black/5 dark:hover:bg-white/5 focus-visible:outline-2 focus-visible:outline-blue-500 focus-visible:outline-offset-[-2px]"
+                      ? "cursor-pointer group hover:bg-black/5 focus-visible:outline-2 focus-visible:outline-blue-500 focus-visible:outline-offset-[-2px]"
                       : ""
                   }`}
                   style={{ color: "var(--mf-fg)", userSelect: "none" }}
@@ -649,7 +649,7 @@ export function DataTable({
                       >
                         {isSorted && activeSortDir === "asc" ? (
                           <span
-                            className="font-bold text-blue-600 dark:text-blue-400"
+                            className="font-bold text-blue-600"
                             style={{ color: "var(--mf-accent)" }}
                             title="Sorted ascending"
                           >
@@ -657,7 +657,7 @@ export function DataTable({
                           </span>
                         ) : isSorted && activeSortDir === "desc" ? (
                           <span
-                            className="font-bold text-blue-600 dark:text-blue-400"
+                            className="font-bold text-blue-600"
                             style={{ color: "var(--mf-accent)" }}
                             title="Sorted descending"
                           >

@@ -146,9 +146,10 @@ export function CategoriesTab({ stats, start, end, planType, optionType, request
   const heatFigure = useMemo(() => {
     const cats = [...rotationCats].sort((a, b) => b.median_return - a.median_return);
     const periods = rotation?.periods ?? [];
-    const x = periods.map((p) => periodLabel(p, rotation?.unit));
-    const y = ["Market (median fund)", ...cats.map((c) => rotLabel(c))];
-    const z = [rotation?.market_period_median ?? [], ...cats.map((c) => c.heat)];
+    // The last period, if the window ends inside it, is marked: it runs only to the window's end.
+    const x = periods.map((p, i) => periodLabel(p, rotation?.unit) + (rotation?.partial_last && i === periods.length - 1 ? "*" : ""));
+    const y = cats.map((c) => rotLabel(c));
+    const z = cats.map((c) => c.heat);
     const all = z.flat().filter((v): v is number => v !== null && Number.isFinite(v));
     // Symmetric around zero so a colour means the same size of move up or down.
     const lim = all.length ? Math.max(...all.map(Math.abs).sort((a, b) => a - b).slice(0, Math.max(1, Math.floor(all.length * 0.98)))) : 1;
@@ -163,12 +164,12 @@ export function CategoriesTab({ stats, start, end, planType, optionType, request
           zmax: lim,
           zmid: 0,
           colorscale: [[0, "#b91c1c"], [0.5, "#f8fafc"], [1, "#047857"]],
-          // No "%" in the cells: they are small, and the colour bar carries the unit.
+          // No unit in the cells: they are small, and the colour bar carries it.
           text: z.map((row) => row.map((v) => (v === null || v === undefined ? "" : formatSignedPct(v, 1).replace(/%$/, "")))),
           texttemplate: "%{text}",
           textfont: { size: 9 },
-          hovertemplate: "<b>%{y}</b><br>%{x}: %{z:+.2f}%<extra></extra>",
-          colorbar: { ticksuffix: "%", thickness: 10 },
+          hovertemplate: "<b>%{y}</b><br>%{x}: %{z:+.2f} pp against its asset class<extra></extra>",
+          colorbar: { ticksuffix: " pp", thickness: 10 },
           xgap: 1,
           ygap: 1,
         },
@@ -260,12 +261,16 @@ export function CategoriesTab({ stats, start, end, planType, optionType, request
           </Card>
 
           <Card
-            title={rotation.unit === "month" ? "Rotation, month by month" : "Rotation, week by week"}
+            title={`Category leadership, ${rotation.unit ?? "month"} by ${rotation.unit ?? "month"}`}
             basis="window"
-            about={`The median fund's return in each category, ${rotation.unit === "month" ? "month" : "week"} by ${rotation.unit === "month" ? "month" : "week"} (the first and last periods may be partial). Green = up, red = down; the colour scale is the same on both sides of zero. The top row is the whole market's median fund. Read across a row to see a category's run; read down a column to see which categories led that ${rotation.unit}.`}
-            caption="Sorted by the category's return over the whole window, best first."
+            about={`How far each category ran ahead of (green) or behind (red) its own asset class in each ${rotation.unit ?? "month"}, in percentage points: Mid Cap against all Equity, Gilt against all Debt. Against its own class, not the market, so a falling market does not paint every equity category red: what shows is which categories led. Each category and class is an index of all its funds, each counted once (its Direct plan when all plans are shown) from the first month it was priced at the month's start, closed funds included, held through each month; a fund-month that moved over 10x is a figure AMFI got wrong and is left out. Months for a window up to about a year, quarters up to four years, calendar years beyond. Only periods that begin inside the window; a category with under 3 funds at a period's start shows nothing for it.`}
+            caption={`Sorted by the category's return over the whole window, best first.${rotation.partial_last ? " * runs only to the window's end." : ""}`}
           >
-            <PlotlyChart figure={heatFigure} />
+            {rotation.periods.length ? (
+              <PlotlyChart figure={heatFigure} />
+            ) : (
+              <Banner level="info">This window holds no whole {rotation.unit ?? "month"}: pick a window of a month or more to compare categories period by period.</Banner>
+            )}
           </Card>
 
           <Card

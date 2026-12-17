@@ -19,21 +19,31 @@ from typing import Any, Dict, List, Optional
 import pandas as pd
 
 from app.classification import ASSET_CLASSES
-from app.core.cache import cached
+from app.core.cache import MARKET_DATA_TTL_SECONDS, cached
 from app.db import queries as db
+from app.services import warm
 
 #: The asset class the headline breadth and median tiles lead with.
 HEADLINE_CLASS = "Equity"
 
 
-#: A ranked frame is ~10k rows x ~60 columns, several MB: a handful of windows and plans
-#: in use at once is the real working set, not the cache's default 256.
-@cached(ttl=600, maxsize=16)
 def ranked_market(start: Optional[datetime.date], end: Optional[datetime.date], plan_type: str = "All Plans",
                   option_type: str = "All Options", vol_lookback: str = "1Y") -> pd.DataFrame:
     """The whole market (every asset class and category) ranked over the window, with AMFI's
     official returns merged in. Shared: callers filter it, never modify it. Its attrs carry
-    the ranking's exclusions, window and categories_by_class."""
+    the ranking's exclusions, window and categories_by_class.
+
+    Noted for services.warm, which recomputes the windows in use after each sync: ~5 s each."""
+    warm.note("ranked_market", start, end, plan_type, option_type, vol_lookback)
+    return _ranked_market(start, end, plan_type, option_type, vol_lookback)
+
+
+#: A ranked frame is ~10k rows x ~60 columns, several MB: a handful of windows and plans
+#: in use at once is the real working set, not the cache's default 256. Always called with
+#: all five arguments positionally, so a window has one cache key whoever asks.
+@cached(ttl=MARKET_DATA_TTL_SECONDS, maxsize=16)
+def _ranked_market(start: Optional[datetime.date], end: Optional[datetime.date], plan_type: str,
+                   option_type: str, vol_lookback: str) -> pd.DataFrame:
     df = db.get_advanced_leaders_dataframe(plan_type=plan_type, option_type=option_type,
                                            start_date=start, end_date=end, vol_lookback=vol_lookback)
     attrs = dict(df.attrs)
@@ -42,6 +52,9 @@ def ranked_market(start: Optional[datetime.date], end: Optional[datetime.date], 
         df = df.merge(official, on="scheme_code", how="left")
     df.attrs = attrs
     return df
+
+
+warm.register("ranked_market", _ranked_market)
 
 
 def filter_ranked(df: pd.DataFrame, broad_cat: Optional[str] = None, sub_cat: Optional[str] = None) -> pd.DataFrame:

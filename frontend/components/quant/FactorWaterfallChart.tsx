@@ -46,8 +46,7 @@ export function buildFactorWaterfallFigure({
 }: FactorWaterfallChartProps) {
   // 1. If full Plotly figure passed, apply institutional WCAG overrides
   if (figure && figure.data && figure.data.length > 0) {
-    const isDark = typeof document !== "undefined" && document.documentElement.classList.contains("dark");
-    const textColor = isDark ? "#F8FAFC" : "#0F172A";
+    const textColor = "#0F172A";
     return {
       data: figure.data,
       layout: {
@@ -83,8 +82,7 @@ export function buildFactorWaterfallFigure({
       hovertemplate: "<b>%{x}</b><br>Attribution: <b>%{y:+.2f}%</b><extra></extra>",
     };
 
-    const isDark = typeof document !== "undefined" && document.documentElement.classList.contains("dark");
-    const textColor = isDark ? "#F8FAFC" : "#0F172A";
+    const textColor = "#0F172A";
 
     return {
       data: [trace],
@@ -95,7 +93,7 @@ export function buildFactorWaterfallFigure({
           text: title ?? (schemeName ? `Factor Risk Attribution Waterfall — ${schemeName}` : "Institutional Factor Attribution Waterfall"),
           font: { color: textColor, size: 14, weight: 700 },
         },
-        yaxis: { title: "Annualized Return Contribution (%)", ticksuffix: "%", gridcolor: isDark ? "rgba(148, 163, 184, 0.15)" : "rgba(100, 116, 139, 0.2)" },
+        yaxis: { title: "Annualized Return Contribution (%)", ticksuffix: "%", gridcolor: "rgba(100, 116, 139, 0.2)" },
         xaxis: { tickangle: -15 },
         height,
         margin: { l: 50, r: 20, t: 40, b: 60 },
@@ -145,8 +143,7 @@ export function buildFactorWaterfallFigure({
     hovertemplate: "<b>%{x}</b><br>Attribution: <b>%{y:+.2f}%</b><extra></extra>",
   };
 
-  const isDark = typeof document !== "undefined" && document.documentElement.classList.contains("dark");
-  const textColor = isDark ? "#F8FAFC" : "#0F172A";
+  const textColor = "#0F172A";
 
   return {
     data: [trace],
@@ -157,7 +154,7 @@ export function buildFactorWaterfallFigure({
         text: title ?? (schemeName ? `Factor Risk Attribution Waterfall — ${schemeName}` : "Institutional Factor Attribution Waterfall"),
         font: { color: textColor, size: 14, weight: 700 },
       },
-      yaxis: { title: "Annualized Return Contribution (%)", ticksuffix: "%", gridcolor: isDark ? "rgba(148, 163, 184, 0.15)" : "rgba(100, 116, 139, 0.2)" },
+      yaxis: { title: "Annualized Return Contribution (%)", ticksuffix: "%", gridcolor: "rgba(100, 116, 139, 0.2)" },
       xaxis: { tickangle: -15 },
       height,
       margin: { l: 50, r: 20, t: 40, b: 60 },

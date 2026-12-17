@@ -34,6 +34,10 @@ from app.services.holdings_config import DEFAULT_RF_PCT
 
 RISK_WINDOW_DAYS = 3 * 365
 MIN_TRADING_DAYS = 60
+#: The realised record starts when the portfolio first held this share of today's value
+#: (_risk_basis). A judgement call: below it, a day's move is a rounding error in rupees but
+#: weighs as much as any other in a time-weighted series.
+REPRESENTATIVE_SHARE = 0.05
 REDUNDANT_CORR = 0.95
 BACKCAST_FROM = datetime.date(2019, 10, 1)   # before the earliest stress scenario's lookback
 
@@ -86,12 +90,23 @@ def _risk_basis(pid: str) -> Dict[str, Any]:
     if ts["empty"]:
         return {"empty": True}
     start, end = _window(ts)
+    # A time-weighted series gives every day the same weight whatever was invested, so days
+    # when the book held a sliver of today's money speak for all of it: a portfolio that held
+    # Rs 1,500 for its first 15 days, then Rs 56 lakh, had its volatility, drawdown and CAGR
+    # set by those 15 days of one arbitrage fund. The record starts when the book first held
+    # REPRESENTATIVE_SHARE of today's value.
+    value = ts["value"]
+    trimmed_from = None
+    if len(value) and float(value.iloc[-1]) > 0:
+        big = value.index[value >= REPRESENTATIVE_SHARE * float(value.iloc[-1])]
+        if len(big) and big[0] > start:
+            trimmed_from, start = start, big[0]
     realised_days = int(((ts["index"] >= start) & (ts["index"] <= end)).sum())
     # Measured here, on the whole index, because this is where the chosen basis is decided --
     # every figure below is annualised on this one number rather than re-deriving its own.
     realised = {"empty": False, "basis": "realised", "index": ts["twr"], "bench": ts["bench"],
                 "bench_code": ts["bench_code"], "bench_name": ts["bench_name"], "start": start, "end": end,
-                "realised_days": realised_days,
+                "realised_days": realised_days, "trimmed_from": trimmed_from,
                 "obs_per_year": quant_analytics.infer_obs_per_year(ts["index"])}
     if realised_days >= MIN_TRADING_DAYS:
         return realised
@@ -107,6 +122,10 @@ def _risk_basis(pid: str) -> Dict[str, Any]:
 
 def _basis_note(b: Dict[str, Any]) -> Optional[str]:
     if b["basis"] != "current_mix":
+        if b.get("trimmed_from") is not None:
+            return (f"Measured from {b['start'].strftime('%d %b %Y')}, when the portfolio first held "
+                    f"{REPRESENTATIVE_SHARE:.0%} of today's value. The days before it, on a small fraction of "
+                    f"your money, would otherwise count as much as today's.")
         return None
     return (f"Your portfolio has {b['realised_days']} trading day(s) of its own history, so these statistics replay "
             f"today's fund mix over the funds' own NAVs from {b['start'].strftime('%d %b %Y')} (hypothetical). "
@@ -311,21 +330,52 @@ def factors(pid: str, rf_pct: float = DEFAULT_RF_PCT) -> Dict[str, Any]:
     base = {"empty": False, "basis": b["basis"], "basis_note": _basis_note(b),
             "window": {"start": start.strftime("%Y-%m-%d"), "end": end.strftime("%Y-%m-%d")}}
     if len(fund_returns) < MIN_TRADING_DAYS:
-        return {**base, "unavailable": True, "reason": f"Factor regression needs {MIN_TRADING_DAYS}+ trading days."}
+        return _current_mix_factors(pid, rf_pct) or {
+            **base, "unavailable": True, "reason": f"Factor regression needs {MIN_TRADING_DAYS}+ trading days."}
     factor_df = factor_model.get_indian_factor_returns(start.date(), end.date(), rf_daily=rf_daily)
     if factor_df.empty or any(c not in factor_df.columns for c in ("mkt_excess", "smb", "hml")):
         return {**base, "unavailable": True, "reason": "Factor proxy funds lack NAV data for this window (see Data Management → factor proxies)."}
     try:
         attr = factor_model.compute_multivariate_factor_attribution(fund_returns, factor_df, rf_daily=rf_daily)
     except ValueError as e:
-        return {**base, "unavailable": True, "reason": str(e)}
+        # Too few days that both the portfolio and the factor proxies priced (a liquid book
+        # ticks on weekends, the proxies do not): the stress test's factor what-if already
+        # runs on today's mix over the funds' own NAVs, so this tab uses the same series
+        # rather than saying "not enough history" beside a stress test that has it.
+        return _current_mix_factors(pid, rf_pct) or {**base, "unavailable": True, "reason": str(e)}
     return {**base, "regression": attr, "figures": factor_model.build_factor_figures(attr, "Your portfolio")}
+
+
+def _current_mix_factors(pid: str, rf_pct: float) -> Optional[Dict[str, Any]]:
+    """The factor regression on today's fund mix replayed over the funds' own NAVs -- the
+    series stress()'s factor what-if uses. None when that is too short or fails too."""
+    bc = backcast(pid)
+    if bc["empty"]:
+        return None
+    recent = recent_returns(bc)
+    if len(recent) < MIN_TRADING_DAYS:
+        return None
+    _, rf_daily = _rf(rf_pct, bc["obs_per_year"])
+    fdf = factor_model.get_indian_factor_returns(recent.index[0].date(), recent.index[-1].date(), rf_daily=rf_daily)
+    if fdf.empty or any(c not in fdf.columns for c in ("mkt_excess", "smb", "hml")):
+        return None
+    try:
+        attr = factor_model.compute_multivariate_factor_attribution(recent, fdf, rf_daily=rf_daily)
+    except ValueError:
+        return None
+    start, end = recent.index[0], recent.index[-1]
+    return {"empty": False, "basis": "current_mix",
+            "basis_note": (f"Your own history is too short for a factor regression, so this replays today's fund mix "
+                           f"over the funds' own NAVs from {start.strftime('%d %b %Y')} (hypothetical) -- the same "
+                           f"series the stress test's factor what-if uses."),
+            "window": {"start": start.strftime("%Y-%m-%d"), "end": end.strftime("%Y-%m-%d")},
+            "regression": attr, "figures": factor_model.build_factor_figures(attr, "Your portfolio")}
 
 
 # --- Current-mix backcast, stress and Monte Carlo ---------------------------------------------
 
 @cached(ttl=600, maxsize=32)
-def _backcast_cached(pid_key: str, ledger_v: int, data_v: int) -> Dict[str, Any]:
+def _backcast_cached(pid_key: str, ledger_v: int, data_v: int, _day: datetime.date) -> Dict[str, Any]:
     from app.db import queries as db
 
     weights, meta, total = _current_weights(pid_key)
@@ -336,6 +386,8 @@ def _backcast_cached(pid_key: str, ledger_v: int, data_v: int) -> Dict[str, Any]
     load = codes + ([bench_code] if bench_code and bench_code not in codes else [])
     nav_long = db.get_nav_history_dataframe(load, start_date=BACKCAST_FROM)
     nav_long = nav_long.assign(nav_date=pd.to_datetime(nav_long["nav_date"]))   # the loader's frame is shared
+    # Nothing dated after today, as the rest of the Holdings page (holdings_service.cap_meta_to_today).
+    nav_long = nav_long[nav_long["nav_date"] <= pd.Timestamp(svc._today())]
     all_nav = nav_long.pivot_table(index="nav_date", columns="scheme_code", values="nav", aggfunc="last").sort_index()
     nav = all_nav.reindex(columns=codes).ffill()
     rets = nav.pct_change()
@@ -371,7 +423,7 @@ def _backcast_cached(pid_key: str, ledger_v: int, data_v: int) -> Dict[str, Any]
 
 def backcast(pid: str) -> Dict[str, Any]:
     """Cached per (view, ledger version, market-data version). Read-only."""
-    return _backcast_cached(svc.view_key(pid), svc.ledger_version(), get_data_version())
+    return _backcast_cached(svc.view_key(pid), svc.ledger_version(), get_data_version(), svc._today())
 
 
 def stress(pid: str, shocks: Dict[str, float]) -> Dict[str, Any]:

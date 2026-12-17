@@ -32,7 +32,7 @@ const Plot = dynamic(
   {
     ssr: false,
     loading: () => (
-      <div className="w-full h-full min-h-[340px] flex flex-col items-center justify-center animate-pulse rounded-lg bg-slate-100/40 dark:bg-slate-800/20">
+      <div className="w-full h-full min-h-[340px] flex flex-col items-center justify-center animate-pulse rounded-lg bg-slate-100/40">
         <div className="w-7 h-7 rounded-full border-2 border-blue-500/30 border-t-blue-500 animate-spin mb-2" />
         <span className="text-xs text-slate-400 font-medium">Loading visualization...</span>
       </div>
@@ -48,13 +48,12 @@ export interface PlotlyChartProps {
 
 export function getPlotlyChartLayout(
   figureLayout?: Record<string, unknown>,
-  isDark?: boolean,
   figureData?: unknown[]
 ): Record<string, unknown> {
-  const isDarkTheme = isDark ?? (typeof document !== "undefined" && document.documentElement.classList.contains("dark"));
-  const textColor = isDarkTheme ? "#f8fafc" : "#0f172a";
-  const hoverBg = isDarkTheme ? "#1e293b" : "#ffffff";
-  const hoverBorder = isDarkTheme ? "#475569" : "#cbd5e1";
+  // One light theme: dark mode was removed (2026-09-12), with the dark branch that was here.
+  const textColor = "#0f172a";
+  const hoverBg = "#ffffff";
+  const hoverBorder = "#cbd5e1";
 
   // If the figure has multiple lines/series and no hovermode was explicitly set, default to 'x unified'
   // so the hover pop-up displays all traces in the exact same top-to-bottom visual order as the lines.
@@ -102,7 +101,7 @@ const NO_DATA: unknown[] = [];
 
 function PlotlyChartImpl({ figure, className, style }: PlotlyChartProps) {
   const layout = useMemo(
-    () => getPlotlyChartLayout(figure?.layout, undefined, figure?.data as unknown[]),
+    () => getPlotlyChartLayout(figure?.layout, figure?.data as unknown[]),
     [figure?.layout, figure?.data]
   );
   const chartHeight = typeof layout.height === "number" && layout.height > 0 ? (layout.height as number) : 360;

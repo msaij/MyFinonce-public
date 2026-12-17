@@ -45,7 +45,7 @@ export function RiskTab({
           tooltip={
             <FormulaTooltip
               label="Sharpe ratio"
-              formula="\text{Sharpe} = \frac{R_p - R_f}{\sigma_p}"
+              formula="Sharpe = (Rp − Rf) / σp"
               description="Annualised return above the risk-free rate, per unit of annualised volatility. Annualised on the number of NAVs the fund actually publishes a year, not a fixed 252."
             />
           }
@@ -58,7 +58,7 @@ export function RiskTab({
           tooltip={
             <FormulaTooltip
               label="Sortino ratio"
-              formula="\text{Sortino} = \frac{R_p - R_f}{\sigma_d}"
+              formula="Sortino = (Rp − Rf) / σ(downside)"
               description="Like Sharpe, but only the falls count as risk: a fund is not marked down for jumping up."
             />
           }
@@ -89,7 +89,7 @@ export function RiskTab({
           tooltip={
             <FormulaTooltip
               label="Value at Risk, 95% daily"
-              formula="\text{VaR}_{95} = Q_{0.05}(R_{\text{daily}})"
+              formula="VaR 95% = 5th percentile of daily returns"
               description="On 19 days out of 20 in this window the fund lost less than this in a day. Read straight from the window's own daily returns; no bell curve is assumed."
             />
           }
@@ -101,7 +101,7 @@ export function RiskTab({
           tooltip={
             <FormulaTooltip
               label="Conditional VaR (expected shortfall)"
-              formula="\text{CVaR}_{95} = \mathbb{E}[R \mid R \le \text{VaR}_{95}]"
+              formula="CVaR 95% = mean of the daily returns at or below VaR 95%"
               description="The average loss on the worst 1-in-20 days: how bad it is once the VaR line is crossed."
             />
           }

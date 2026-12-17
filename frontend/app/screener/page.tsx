@@ -73,24 +73,27 @@ const SCREENER_TABLE_COLUMNS: ColumnConfig[] = [
     label: "TER %",
     format: "number",
     sortValue: (row) => (row.expense_ratio != null ? Number(row.expense_ratio) : row.ter_base_expense_ratio != null ? Number(row.ter_base_expense_ratio) : null),
+    // The total TER leads, as on every other page and as the column sorts and the Max TER
+    // filter works; the base expense ratio (before GST and trading costs) is the detail.
+    // The base used to lead, so the figure shown was not the one sorted on.
     render: (row) => {
       const baseTer = row.ter_base_expense_ratio != null ? Number(row.ter_base_expense_ratio) : null;
       const totalTer = row.expense_ratio != null ? Number(row.expense_ratio) : null;
-      if (baseTer !== null) {
-        return (
-          <div className="flex flex-col" title={`Base TER: ${baseTer.toFixed(4)}% | Total TER: ${totalTer !== null ? totalTer.toFixed(4) : "N/A"}%`}>
-            <span className="font-semibold text-xs" style={{ color: "var(--mf-fg)" }}>
-              {baseTer.toFixed(4)}%
-            </span>
-            {totalTer !== null && Math.abs(totalTer - baseTer) > 0.001 && (
-              <span className="text-[10px]" style={{ color: "var(--mf-muted)" }}>
-                Total: {totalTer.toFixed(4)}%
-              </span>
-            )}
-          </div>
-        );
+      if (totalTer === null) {
+        return baseTer !== null ? <span title="Total TER not disclosed; base expense ratio shown">{baseTer.toFixed(4)}% base</span> : "-";
       }
-      return totalTer !== null ? `${totalTer.toFixed(4)}%` : "-";
+      return (
+        <div className="flex flex-col" title={`Total TER: ${totalTer.toFixed(4)}%${baseTer !== null ? ` | Base expense ratio: ${baseTer.toFixed(4)}%` : ""}`}>
+          <span className="font-semibold text-xs" style={{ color: "var(--mf-fg)" }}>
+            {totalTer.toFixed(4)}%
+          </span>
+          {baseTer !== null && Math.abs(totalTer - baseTer) > 0.001 && (
+            <span className="text-[10px]" style={{ color: "var(--mf-muted)" }}>
+              Base: {baseTer.toFixed(4)}%
+            </span>
+          )}
+        </div>
+      );
     },
   },
   { key: "ter_status", label: "TER Confidence" },
@@ -159,7 +162,10 @@ function ScreenerContent() {
   const [terLabel, setTerLabelState] = useState(() => searchParams.get("ter_label") || getFilter(SECTION, "ter_label", "All Expense Ratios"));
   const [officialTerOnly, setOfficialTerOnly] = useState(() => searchParams.get("official_ter") === "1");
   const [sortLabel, setSortLabelState] = useState(() => searchParams.get("sort") || getFilter(SECTION, "sort_label", "Selected Period Return %"));
-  const [ascending, setAscendingState] = useState(() => getFilter(SECTION, "ascending", false));
+  // The direction the restored sort implies, as picking it does (setSortLabel). This read a
+  // stored "ascending" that nothing ever wrote, so a restored "Lowest Expense Ratio" sort
+  // came back highest first.
+  const [ascending, setAscendingState] = useState(() => sortLabel.startsWith("Lowest"));
   const [limit, setLimitState] = useState(() => getFilter(SECTION, "limit", 250));
   const [searchQuery, setSearchQuery] = useState(() => searchParams.get("search") || "");
   const [schemeCode, setSchemeCode] = useState<number | undefined>(() =>
@@ -516,17 +522,14 @@ function ScreenerContent() {
             <div className="flex flex-wrap items-center gap-6">
               <div>
                 <div className="text-xs font-semibold uppercase" style={{ color: "var(--mf-muted)" }}>
-                  Base Expense Ratio (AMC)
+                  Total expense ratio (TER)
                 </div>
                 <div className="text-xl font-bold" style={{ color: "var(--mf-accent)" }}>
-                  {isolatedRow.ter_base_expense_ratio !== null && isolatedRow.ter_base_expense_ratio !== undefined
-                    ? `${Number(isolatedRow.ter_base_expense_ratio).toFixed(4)}% p.a.`
-                    : isolatedRow.expense_ratio !== null
-                    ? `${Number(isolatedRow.expense_ratio).toFixed(4)}% p.a.`
-                    : "Unavailable"}
+                  {isolatedRow.expense_ratio != null ? `${Number(isolatedRow.expense_ratio).toFixed(4)}% p.a.` : "Unavailable"}
                 </div>
                 <div className="text-xs" style={{ color: "var(--mf-muted)" }}>
-                  Gross Total TER: {isolatedRow.expense_ratio !== null ? `${Number(isolatedRow.expense_ratio).toFixed(4)}% p.a.` : "Unavailable"}
+                  Base expense ratio:{" "}
+                  {isolatedRow.ter_base_expense_ratio != null ? `${Number(isolatedRow.ter_base_expense_ratio).toFixed(4)}% p.a.` : "Unavailable"}
                 </div>
               </div>
               <div className="border-l pl-5" style={{ borderColor: "var(--mf-border)" }}>

@@ -22,10 +22,10 @@ export function AppShell({
   topBarEnd,
 }: {
   children: React.ReactNode;
-  /** More tiles for the right end of the top bar, before the controls (the Calculator page's
+  /** More tiles for the right end of the top bar, before the controls (the Tools page's
    *  rate tiles), so a page's small tiles share one row with the holiday tile. */
   topBarEnd?: React.ReactNode;
-  /** For pages outside the mutual-fund analytics (NSE IPO, Calculator), where the NAV date window
+  /** For pages outside the mutual-fund analytics (NSE IPO, Tools), where the NAV date window
    *  means nothing: hides the controls, and with them the NAV freshness line. The top bar and
    *  its holiday tile stay. */
   hideDateRange?: boolean;

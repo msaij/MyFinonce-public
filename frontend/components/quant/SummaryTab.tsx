@@ -4,6 +4,7 @@ import { FormulaTooltip } from "@/components/shared/FormulaTooltip";
 import { StatCard } from "@/components/shared/StatCard";
 import type { QuantAnalysisResult } from "@/lib/api/quant";
 import { formatSignedPct, toneOf } from "@/lib/format";
+import { formatTer } from "@/lib/holdings";
 import { colorForValue, SHARPE_THRESHOLDS } from "@/lib/metricThresholds";
 import { QUADRANT_LABELS } from "@/lib/overview";
 import { peerVerdict } from "@/lib/quant";
@@ -57,7 +58,7 @@ export function SummaryTab({ result }: { result: QuantAnalysisResult }) {
           tooltip={
             <FormulaTooltip
               label="Sharpe ratio"
-              formula="\text{Sharpe} = \frac{R_p - R_f}{\sigma_p}"
+              formula="Sharpe = (Rp − Rf) / σp"
               description="Annualised return above the risk-free rate, per unit of annualised volatility. Above 1 is strong, above 0.5 good, below 0 the fund earned less than the risk-free rate."
             />
           }
@@ -77,7 +78,7 @@ export function SummaryTab({ result }: { result: QuantAnalysisResult }) {
         />
         <StatCard
           title="Expense ratio"
-          value={profile.expense_ratio != null ? `${profile.expense_ratio.toFixed(2)}%` : "N/A"}
+          value={profile.expense_ratio != null ? `${formatTer(profile.expense_ratio)}%` : "N/A"}
           sub={profile.ter_status === "official" ? "Official, a year" : "Not officially disclosed"}
         />
       </div>

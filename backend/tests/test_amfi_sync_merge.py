@@ -1,6 +1,6 @@
-"""Tests for the single AMFI merge path (_merge_amfi_payload) and the backfill's
-durable resume, both introduced when the three duplicated staging-table merges
-were replaced by primary-key upserts. See db/bulk.py.
+"""Tests for the single AMFI merge path (_merge_amfi_payload), introduced when the three
+duplicated staging-table merges were replaced by primary-key upserts (see db/bulk.py), how
+a NAV-history report is stored through it, and the catch-up's missed-day fill.
 
 test_amfi_sync_write_path.py already covers sync_daily_nav end-to-end through
 the real parser; this file goes at the merge's *semantics* directly -- the
@@ -9,10 +9,10 @@ now live in SCHEME_UPDATE, where a mistake is much quieter.
 """
 
 import datetime
-import threading
 
 import pytest
 
+from app.sync import jobs
 from app import amfi_sync
 from app.db import bulk
 from app.db import connection
@@ -328,359 +328,177 @@ def test_merge_stops_between_batches_and_keeps_committed_rows(db_con, monkeypatc
     assert _fetch("SELECT COUNT(*) FROM nav_history")[0][0] == 20
 
 
-# --- durable resume --------------------------------------------------------
+# --- the catch-up's missed days -------------------------------------------------
+#
+# Fetched one day at a time, every scheme type at once, exactly as a NAV-history partition
+# is (app/sync/nav_history.fetch_day). The API's chunked backfill these tests used to cover
+# is gone: the NAV history is Dagster's (tests/test_orchestration_nav_history.py).
 
 
-@pytest.fixture(autouse=True)
-def _restore_backfill_state():
-    """BACKFILL_STATE is module-global; a test that runs the worker or sets should_stop
-    must not hand that state to whichever test runs next."""
-    saved = dict(amfi_sync.BACKFILL_STATE)
-    yield
-    amfi_sync.BACKFILL_STATE.clear()
-    amfi_sync.BACKFILL_STATE.update(saved)
-
-
-def _cells(n, year=2015):
-    """The `n` oldest chunks of the real backfill grid from `year`, oldest first. Tests use
-    real grid ranges because the progress count ignores keys that are off the grid."""
-    return sorted(amfi_sync.generate_backfill_chunks(year, today=datetime.date(year + 1, 6, 30)))[:n]
-
-
-def test_chunk_keys_stay_the_same_from_one_day_to_the_next():
-    """The grid used to be counted back from today, so every key moved by a day each day:
-    a backfill resumed on a later day matched none of its checkpoints and re-downloaded
-    everything (the live table held 97 'done' ranges for a 49-chunk span)."""
-    day1, day2 = datetime.date(2026, 9, 23), datetime.date(2026, 11, 8)
-    done_on_day1 = {amfi_sync._chunk_unit(f, t) for f, t in amfi_sync.generate_backfill_chunks(2015, today=day1)
-                    if amfi_sync._chunk_is_complete(t, day1)}
-    keys_on_day2 = {amfi_sync._chunk_unit(f, t) for f, t in amfi_sync.generate_backfill_chunks(2015, today=day2)}
-    assert len(done_on_day1) > 40
-    assert done_on_day1 <= keys_on_day2
-
-
-def test_the_start_year_does_not_change_a_chunks_key():
-    today = datetime.date(2026, 11, 8)
-    keys = lambda year: {amfi_sync._chunk_unit(f, t) for f, t in amfi_sync.generate_backfill_chunks(year, today=today)}
-    assert keys(2020) <= keys(2015)
-
-
-def test_chunks_tile_the_range_newest_first_without_gaps_or_overlaps():
-    today = datetime.date(2026, 11, 8)
-    chunks = amfi_sync.generate_backfill_chunks(2015, today=today)
-    assert chunks[0][1] == today
-    assert chunks[-1][0] <= datetime.date(2015, 1, 1)
-    for (newer_from, _), (_, older_to) in zip(chunks, chunks[1:]):
-        assert older_to == newer_from - datetime.timedelta(days=1)
-    # Inclusive ranges: at most 89 days, inside AMFI's 90-day limit per request.
-    assert all((t - f).days <= amfi_sync.BACKFILL_CHUNK_DAYS - 1 for f, t in chunks)
-    assert amfi_sync.generate_backfill_chunks(2027, today=today) == []
-
-
-def test_progress_ignores_checkpoints_written_on_the_old_moving_grid(db_con):
-    con = connection.get_connection()
-    try:
-        for unit in ("2015-01-01..2015-01-12", "2026-06-27..2026-09-23"):
-            bulk.checkpoint_mark(con, amfi_sync.BACKFILL_JOB, unit, "done")
-        bulk.checkpoint_mark(con, amfi_sync.BACKFILL_JOB, amfi_sync._chunk_unit(*_cells(1)[0]), "done")
-    finally:
-        con.close()
-    progress = amfi_sync.get_backfill_progress()
-    assert progress["completed_chunks"] == 1
-    assert progress["completed_units"] == [amfi_sync._chunk_unit(*_cells(1)[0])]
-
-
-def test_the_chunk_holding_today_is_ingested_but_never_checkpointed(db_con, monkeypatch):
-    """It is still gaining days. Checkpointed, the rest of its range would be skipped by
-    every later run, and the daily sync never fills an older day."""
-    monkeypatch.setattr(amfi_sync, "_now_ist", lambda: datetime.datetime(2026, 11, 8, 12, 0))
-    monkeypatch.setattr(db, "refresh_summary_table", lambda: None)
-    processed = []
-    monkeypatch.setattr(amfi_sync, "backfill_single_chunk",
-                        lambda f, t, **_: (processed.append((f, t)), (1, 5))[1])
-
-    amfi_sync._historical_backfill_worker(2026, 2)
-
-    newest, older = processed
-    assert newest[1] == datetime.date(2026, 11, 8)
-    assert amfi_sync.get_backfill_progress()["completed_units"] == [amfi_sync._chunk_unit(*older)]
-
-
-def test_chunk_unit_is_derived_from_the_date_range_not_the_list_position(db_con):
-    """Checkpoint keys must stay valid when the chunk list is regenerated with a
-    different start year or a later end date -- an index-based key would silently
-    mark the wrong ranges complete."""
-    unit = amfi_sync._chunk_unit(datetime.date(2015, 1, 1), datetime.date(2015, 3, 30))
-    assert unit == "2015-01-01..2015-03-30"
-
-
-def test_backfill_skips_chunks_completed_in_a_previous_run(db_con, monkeypatch):
-    """The whole point of the checkpoint table: a restarted backfill must not
-    re-download an hour of work it already has."""
-    chunks = _cells(3)
-    monkeypatch.setattr(amfi_sync, "generate_backfill_chunks", lambda start_year: chunks)
-    monkeypatch.setattr(db, "refresh_summary_table", lambda: None)
-
-    con = connection.get_connection()
-    try:
-        bulk.checkpoint_mark(con, amfi_sync.BACKFILL_JOB,
-                             amfi_sync._chunk_unit(*chunks[0]), "done", rows_written=10)
-    finally:
-        con.close()
-
-    processed = []
-    monkeypatch.setattr(amfi_sync, "backfill_single_chunk",
-                        lambda f, t, **_: (processed.append((f, t)), (1, 5))[1])
-
-    amfi_sync._historical_backfill_worker(2015, None)
-
-    assert processed == chunks[1:], "the already-completed chunk should have been skipped"
-    assert amfi_sync.get_backfill_status()["skipped_chunks"] == 1
-
-
-def test_backfill_checkpoints_each_chunk_it_completes(db_con, monkeypatch):
-    chunks = _cells(1)
-    monkeypatch.setattr(amfi_sync, "generate_backfill_chunks", lambda start_year: chunks)
-    monkeypatch.setattr(db, "refresh_summary_table", lambda: None)
-    monkeypatch.setattr(amfi_sync, "backfill_single_chunk", lambda f, t, **_: (1, 5))
-
-    amfi_sync._historical_backfill_worker(2015, None)
-    assert amfi_sync.get_backfill_progress()["completed_chunks"] == 1
-
-
-def test_backfill_does_not_checkpoint_a_failed_chunk(db_con, monkeypatch):
-    """A failed chunk must be retried next run, not skipped as though done."""
-    chunks = _cells(1)
-    monkeypatch.setattr(amfi_sync, "generate_backfill_chunks", lambda start_year: chunks)
-    monkeypatch.setattr(db, "refresh_summary_table", lambda: None)
-
-    def boom(f, t, **_):
-        raise RuntimeError("download failed")
-
-    monkeypatch.setattr(amfi_sync, "backfill_single_chunk", boom)
-    amfi_sync._historical_backfill_worker(2015, None)
-
-    assert amfi_sync.get_backfill_progress()["completed_chunks"] == 0
-    status = amfi_sync.get_backfill_status()
-    assert "download failed" in status["last_error"]
-    # The page used to say "completed!" for a run whose every chunk failed.
-    assert (status["outcome"], status["failed_chunks"]) == ("failed", 1)
-
-
-def _stores(n):
-    """A chunk stub that reports `n` NAVs actually stored, through `stats` as the real one does."""
-    def chunk(f, t, stats=None, **_):
-        if stats is not None:
-            stats["nav_changed"] = n
-        return (1, 500)
-    return chunk
-
-
-def test_backfill_counts_rows_stored_not_rows_read(db_con, monkeypatch):
-    """Re-running over held history reported millions "ingested" while storing nothing. A run
-    that stores nothing also skips the closing full split scan (up to 15 minutes under the
-    write lock, with Start refused all the while)."""
-    chunks = _cells(2)
-    monkeypatch.setattr(amfi_sync, "generate_backfill_chunks", lambda start_year: chunks)
-    monkeypatch.setattr(db, "refresh_summary_table", lambda: None)
-    scans = []
-    monkeypatch.setattr(amfi_sync, "normalize_splits",
-                        lambda **kw: (scans.append(kw), {"ok": True, "recent_ok": True, "rows_adjusted": 0})[1])
-    monkeypatch.setattr(amfi_sync, "backfill_single_chunk", _stores(0))
-
-    amfi_sync._historical_backfill_worker(2015, None)
-    status = amfi_sync.get_backfill_status()
-    assert (status["records_added"], status["outcome"]) == (0, "completed")
-    assert status["last_progress_at"] is not None, "the page tells slow from stuck by it"
-    assert scans == []
-
-
-def test_a_failed_closing_split_repair_is_not_reported_as_completed(db_con, monkeypatch):
-    chunks = _cells(1)
-    monkeypatch.setattr(amfi_sync, "generate_backfill_chunks", lambda start_year: chunks)
-    monkeypatch.setattr(db, "refresh_summary_table", lambda: None)
-    monkeypatch.setattr(amfi_sync, "backfill_single_chunk", _stores(7))
-    monkeypatch.setattr(amfi_sync, "normalize_splits", lambda **kw: {
-        "ok": False, "recent_ok": True, "rows_adjusted": 0, "reason": "Full-history scan failed (timeout)"})
-
-    amfi_sync._historical_backfill_worker(2015, None)
-    status = amfi_sync.get_backfill_status()
-    assert status["records_added"] == 7
-    assert status["outcome"] == "failed" and "timeout" in status["splits_error"]
-
-
-def test_a_gap_fill_that_fails_is_reported_not_swallowed(monkeypatch):
-    """Once today's file lands, the newest stored date moves past the hole and nothing sees it
-    as stale again, so a failed range has to be said at the time."""
-    def chunk(f, t, stats=None, **_):
-        if f.month == 8:
-            raise RuntimeError("AMFI history report down")
-        stats["nav_changed"] = 4
-        return (1, 9)
-
-    monkeypatch.setattr(amfi_sync, "backfill_single_chunk", chunk)
-    filled, failed = amfi_sync._fill_missing_days(lambda _s: None, datetime.date(2026, 6, 1), datetime.date(2026, 9, 30))
-    assert (filled, failed) == (4, ["2026-08-29..2026-09-30"])
-    note = amfi_sync._fill_note(filled, failed)
-    assert "Filled 4 NAVs" in note and "Could not fill 2026-08-29..2026-09-30" in note
-
-
-def test_backfill_does_not_checkpoint_a_chunk_cut_short_by_a_stop(db_con, monkeypatch):
-    """A stopped chunk committed a correct *prefix* of its rows. Marking it done
-    would leave a permanent hole that no later run ever fills."""
-    chunks = _cells(1)
-    monkeypatch.setattr(amfi_sync, "generate_backfill_chunks", lambda start_year: chunks)
-    monkeypatch.setattr(db, "refresh_summary_table", lambda: None)
-
-    def stop_midway(f, t, **_):
-        amfi_sync.stop_historical_backfill()
-        return (1, 5)
-
-    monkeypatch.setattr(amfi_sync, "backfill_single_chunk", stop_midway)
-    amfi_sync._historical_backfill_worker(2015, None)
-
-    assert amfi_sync.get_backfill_progress()["completed_chunks"] == 0
-    # Cleared once the run is over: nothing else may act on a Stop meant for this run.
-    assert amfi_sync.get_backfill_status()["should_stop"] is False
-    assert amfi_sync.get_backfill_status()["outcome"] == "stopped"
-
-
-def test_the_worker_passes_its_own_stop_check_to_each_chunk(db_con, monkeypatch):
-    chunks = _cells(1)
-    monkeypatch.setattr(amfi_sync, "generate_backfill_chunks", lambda start_year: chunks)
-    monkeypatch.setattr(db, "refresh_summary_table", lambda: None)
-    seen = {}
-
-    def chunk(f, t, should_stop=None, **_):
-        seen["before"] = should_stop()
-        amfi_sync.stop_historical_backfill()
-        seen["after"] = should_stop()
-        return (1, 5)
-
-    monkeypatch.setattr(amfi_sync, "backfill_single_chunk", chunk)
-    amfi_sync._historical_backfill_worker(2015, None)
-    assert seen == {"before": False, "after": True}
-
-
-def test_a_stop_left_over_from_a_backfill_does_not_empty_a_catch_up_fill(db_con, monkeypatch):
-    """The catch-up fills missed days through the same chunk path. It used to read the
-    backfill's stop flag, which stayed set after a Stop, so every later fill merged nothing
-    -- not one batch -- and still logged success."""
+def _fetching(monkeypatch, fail_on=()):
+    """fetch_day stubbed: each day gets one row for scheme 500001, except those in `fail_on`."""
     from tests.test_nav_restatement import _report
+    from app.sync.nav_history import DayFetchFailed, FetchedDay
 
-    monkeypatch.setattr(bulk, "DEFAULT_BATCH_SIZE", 2)
-    days = [datetime.date(2026, 9, 1) + datetime.timedelta(days=i) for i in range(6)]
-    _with_payload(monkeypatch, _report([(500001, d, 100.0 + i) for i, d in enumerate(days)]))
-    amfi_sync.BACKFILL_STATE["should_stop"] = True
+    asked = []
 
-    _, nav = amfi_sync.backfill_single_chunk(days[0], days[-1])
+    def fetch(client, day, **_):
+        asked.append(day)
+        if day in fail_on:
+            raise DayFetchFailed(f"AMFI sent no NAV-history report for {day} in 4 requests")
+        return FetchedDay(day, _report([(500001, day, 100.0 + day.day)]), 1)
 
-    assert nav == 6
-    assert _fetch("SELECT COUNT(*) FROM nav_history WHERE scheme_code = 500001")[0][0] == 6
-
-
-def test_a_failing_final_rebuild_still_releases_the_run(db_con, monkeypatch):
-    """The closing summary rebuild ran unguarded, after the loop: one failure there left
-    is_running set for good, so every later Start answered 409 until a restart."""
-    # A run that stored rows: one that stored none skips the closing repair and rebuild.
-    chunks = _cells(1)
-    monkeypatch.setattr(amfi_sync, "generate_backfill_chunks", lambda start_year: chunks)
-    monkeypatch.setattr(amfi_sync, "backfill_single_chunk", _stores(3))
-    monkeypatch.setattr(amfi_sync, "normalize_splits", lambda **kw: {"ok": True, "recent_ok": True, "rows_adjusted": 0})
-
-    def rebuild_fails():
-        raise RuntimeError("rebuild failed")
-
-    monkeypatch.setattr(db, "refresh_summary_table", rebuild_fails)
-    amfi_sync._historical_backfill_worker(2015, None)
-
-    status = amfi_sync.get_backfill_status()
-    assert status["is_running"] is False
-    assert "rebuild failed" in status["last_error"]
-    assert status["finished_at"] is not None
+    monkeypatch.setattr(amfi_sync, "fetch_day", fetch)
+    return asked
 
 
-class _FakeAmfi:
-    """Stands in for AmfiClient so the chunk path can be driven without the network."""
-
-    payload = ""
-
-    def download_bulk_historical_report(self, from_date, to_date):
-        return self.payload
-
-    def parse_amfi_nav_lines(self, raw_text, default_amc=""):
-        from app.amfi_client import AmfiClient
-
-        return AmfiClient().parse_amfi_nav_lines(raw_text, default_amc)
-
-
-AMFI_HTML_ERROR_PAGE = (
-    "<!DOCTYPE html><html><head><title>View/Download NAV History</title></head>"
-    "<body><form action='./DownloadNAVHistoryReport_Po.aspx'>" + "x" * 500 + "</form></body></html>"
-)
-AMFI_EMPTY_REPORT = "Scheme Code;ISIN Div Payout/ ISIN Growth;ISIN Div Reinvestment;Scheme Name;Plan;Option;Net Asset Value;Date\n" + " " * 120
+def test_missed_days_are_fetched_one_day_at_a_time_and_stored(db_con, monkeypatch):
+    """From the newest stored day, which can be partial (a weekend carries only the liquid
+    funds), up to the day before the expected one, which today's file brings."""
+    asked = _fetching(monkeypatch)
+    steps = []
+    filled, failed = amfi_sync._fill_missing_days(lambda name, detail="": steps.append(detail),
+                                                  datetime.date(2026, 9, 1), datetime.date(2026, 9, 4))
+    assert asked == [datetime.date(2026, 9, d) for d in (1, 2, 3)]
+    assert (filled, failed) == (3, [])
+    assert _fetch("SELECT COUNT(*) FROM nav_history WHERE scheme_code = 500001")[0][0] == 3
+    assert steps[0] == "2026-09-01 (to 2026-09-03)"
 
 
-def _with_payload(monkeypatch, payload):
-    _FakeAmfi.payload = payload
-    monkeypatch.setattr(amfi_sync, "AmfiClient", _FakeAmfi)
+def test_a_missed_day_that_fails_is_reported_not_swallowed(db_con, monkeypatch):
+    """Once today's file lands, the newest stored date moves past the hole and nothing sees
+    it as stale again, so a failed day has to be said at the time. The days around it are
+    still stored."""
+    _fetching(monkeypatch, fail_on={datetime.date(2026, 9, 2)})
+    filled, failed = amfi_sync._fill_missing_days(lambda *_: None, datetime.date(2026, 9, 1), datetime.date(2026, 9, 4))
+    assert (filled, failed) == (2, ["2026-09-02"])
+    note = jobs._fill_note(filled, failed)
+    assert "Filled 2 NAVs" in note and "Could not fill 2026-09-02" in note
+    assert "re-check" in note and "backfill" not in note.lower()
 
 
-def test_a_chunk_that_downloads_no_report_is_not_checkpointed_as_done(db_con, monkeypatch):
-    """AMFI serving its HTML form page (HTTP 200, parses to zero rows) must fail the
-    chunk. Checkpointing it 'done' would make every later resume skip that range, so a
-    whole backfill could report itself complete having ingested nothing."""
-    chunks = _cells(1)
-    monkeypatch.setattr(amfi_sync, "generate_backfill_chunks", lambda start_year: chunks)
-    monkeypatch.setattr(db, "refresh_summary_table", lambda: None)
-    _with_payload(monkeypatch, AMFI_HTML_ERROR_PAGE)
-
-    with pytest.raises(amfi_sync.ChunkDownloadError):
-        amfi_sync.backfill_single_chunk(*chunks[0])
-
-    amfi_sync._historical_backfill_worker(2015, None)
-    assert amfi_sync.get_backfill_progress()["completed_chunks"] == 0
-    assert "not a NAV report" in amfi_sync.get_backfill_status()["last_error"]
+def test_nothing_is_fetched_when_at_most_a_day_behind(monkeypatch):
+    asked = _fetching(monkeypatch)
+    assert amfi_sync._fill_missing_days(lambda *_: None, datetime.date(2026, 9, 3), datetime.date(2026, 9, 4)) == (0, [])
+    assert amfi_sync._fill_missing_days(lambda *_: None, None, datetime.date(2026, 9, 4)) == (0, [])
+    assert asked == []
 
 
-def test_an_empty_download_fails_the_chunk_rather_than_completing_it(db_con, monkeypatch):
-    chunks = _cells(1)
-    monkeypatch.setattr(amfi_sync, "generate_backfill_chunks", lambda start_year: chunks)
-    monkeypatch.setattr(db, "refresh_summary_table", lambda: None)
-    _with_payload(monkeypatch, "")
-
-    amfi_sync._historical_backfill_worker(2015, None)
-    assert amfi_sync.get_backfill_progress()["completed_chunks"] == 0
-
-
-def test_a_valid_report_with_no_rows_still_completes_the_chunk(db_con, monkeypatch):
-    """A date range older than AMFI's own history is genuinely done: it must be
-    checkpointed, or every future run would re-download it forever."""
-    chunks = _cells(1, 2001)
-    monkeypatch.setattr(amfi_sync, "generate_backfill_chunks", lambda start_year: chunks)
-    monkeypatch.setattr(db, "refresh_summary_table", lambda: None)
-    _with_payload(monkeypatch, AMFI_EMPTY_REPORT)
-
-    assert amfi_sync.backfill_single_chunk(*chunks[0]) == (0, 0)
-    amfi_sync._historical_backfill_worker(2001, None)
-    assert amfi_sync.get_backfill_progress()["completed_chunks"] == 1
-
-
-def test_start_backfill_with_resume_false_clears_prior_progress(db_con, monkeypatch):
+def test_a_history_report_never_overwrites_what_is_stored_about_a_scheme(db_con):
+    """22 Nov 2026: history windows rewrote today's names, plans and SEBI categories with the
+    report's old ones. A history report may add a scheme and fill a blank, nothing more."""
     con = connection.get_connection()
     try:
-        bulk.checkpoint_mark(con, amfi_sync.BACKFILL_JOB, amfi_sync._chunk_unit(*_cells(1)[0]), "done")
+        con.execute("""INSERT INTO schemes (scheme_code, scheme_name, fund_house, category, plan_type, plan_source,
+                                            option_type, option_source, isin)
+                       VALUES (111111, 'Fund A - Direct Plan - Growth', 'A Mutual Fund',
+                               'Equity Scheme - Large Cap Fund', 'Direct', 'amfi', 'Growth', 'amfi', 'INF111'),
+                              (222222, 'Fund B', NULL, NULL, NULL, NULL, NULL, NULL, NULL)""")
     finally:
         con.close()
-    monkeypatch.setattr(amfi_sync, "generate_backfill_chunks", lambda start_year: [])
-    monkeypatch.setattr(db, "refresh_summary_table", lambda: None)
+    old_report = (
+        "Scheme Code;Scheme Name;ISIN Div Payout/ISIN Growth;ISIN Div Reinvestment;Net Asset Value;Repurchase Price;Sale Price;Date\n"
+        "Open Ended Schemes ( Income )\n\nOld Name Mutual Fund\n\n"
+        "111111;Fund A Regular Plan Dividend 2010 name;INF999;-;10.5;;;05-Jan-2010\n"
+        "222222;Fund B 2010 name;INF222;-;11.5;;;05-Jan-2010\n"
+        "333333;Fund C, closed in 2012;INF333;-;12.5;;;05-Jan-2010\n"
+    )
+    amfi_sync.ingest_history_report(old_report, label="test history")
+    con = connection.get_connection()
+    try:
+        rows = {r[0]: r[1:] for r in con.execute(
+            "SELECT scheme_code, scheme_name, fund_house, category, plan_type, option_type, isin FROM schemes").fetchall()}
+        navs = con.execute("SELECT count(*) FROM nav_history").fetchone()[0]
+    finally:
+        con.close()
+    assert rows[111111] == ("Fund A - Direct Plan - Growth", "A Mutual Fund", "Equity Scheme - Large Cap Fund",
+                            "Direct", "Growth", "INF111"), "stored metadata was overwritten by an old report"
+    # Blanks are filled; the name, already stored, is not replaced.
+    assert rows[222222][0] == "Fund B"
+    assert rows[222222][1] == "Old Name Mutual Fund" and rows[222222][5] == "INF222"
+    # A scheme the database does not know is added from the report.
+    assert rows[333333][0] == "Fund C, closed in 2012"
+    assert navs == 3
 
-    assert amfi_sync.get_backfill_progress()["completed_chunks"] == 1
-    assert amfi_sync.start_historical_backfill(2015, resume=False) is True
-    # The clear happens synchronously, before the worker thread is started.
-    assert amfi_sync.get_backfill_progress()["completed_chunks"] == 0
-    # Joined while this test's patches still hold: left running, the worker carried on into
-    # the next test's setup and deadlocked against its table reset.
-    for thread in threading.enumerate():
-        if thread.name == amfi_sync.BACKFILL_THREAD_NAME:
-            thread.join(timeout=60)
+
+def test_a_history_report_turns_other_into_idcw_only_on_a_real_reinvestment_isin(db_con):
+    """23 Nov 2026: the backfill filled in reinvestment ISINs for five closed UTI dividend
+    options and left them "Other". A real reinvestment ISIN of the scheme's own settles it;
+    a repeated main ISIN, a placeholder, or a stated Growth does not move."""
+    con = connection.get_connection()
+    try:
+        con.execute("""INSERT INTO schemes (scheme_code, scheme_name, option_type, option_source, isin) VALUES
+                       (126630, 'UTI FTIF - Annual Div Option', 'Other', NULL, 'INF789F010T0'),
+                       (106526, 'PineBridge - Bonus Option', 'Other', NULL, 'INF178L01BX2'),
+                       (129286, 'IL&FS Series 1B', 'Other', NULL, 'INF613Q01033'),
+                       (111111, 'Fund A - Growth', 'Growth', 'amfi', 'INF111111111')""")
+    finally:
+        con.close()
+    report = (
+        "Scheme Code;Scheme Name;ISIN Div Payout/ISIN Growth;ISIN Div Reinvestment;Net Asset Value;Repurchase Price;Sale Price;Date\n"
+        "Close Ended Schemes ( Income )\n\nA Mutual Fund\n\n"
+        "126630;UTI FTIF - Annual Div Option;INF789F010T0;INF789F011T8;10.5;;;05-Jan-2014\n"
+        "106526;PineBridge - Bonus Option;INF178L01BX2;INF178L01BX2;11.5;;;05-Jan-2014\n"
+        "129286;IL&FS Series 1B;INF613Q01033;Redeemed;12.5;;;05-Jan-2014\n"
+        "111111;Fund A - Growth;INF111111111;INF111111129;13.5;;;05-Jan-2014\n"
+    )
+    amfi_sync.ingest_history_report(report, label="test history")
+    stored = {r[0]: r[1:] for r in _fetch("SELECT scheme_code, option_type, option_source, isin_reinvestment FROM schemes")}
+    assert stored[126630] == ("IDCW", "isin", "INF789F011T8")
+    assert stored[106526][:2] == ("Other", None), "a repeated main ISIN is no reinvestment ISIN"
+    assert stored[129286][:2] == ("Other", None), "a placeholder is no reinvestment ISIN"
+    assert stored[111111][:2] == ("Growth", "amfi"), "history never overrides a stated option"
+
+
+def test_the_migration_relabels_other_only_on_a_real_reinvestment_isin(db_con):
+    from app.db import migrate
+
+    con = connection.get_connection()
+    try:
+        con.execute("""INSERT INTO schemes (scheme_code, scheme_name, option_type, isin, isin_reinvestment) VALUES
+                       (1, 'Div Option', 'Other', 'INF789F010T0', 'INF789F011T8'),
+                       (2, 'Bonus Option', 'Other', 'INF178L01BX2', 'INF178L01BX2'),
+                       (3, 'Redeemed', 'Other', 'INF613Q01033', 'Redeemed'),
+                       (4, 'Growth', 'Growth', 'INF111111111', 'INF111111129'),
+                       (5, 'Unknown', 'Other', 'INF222222222', NULL)""")
+        con.execute(migrate.OTHER_WITH_REINVESTMENT_ISIN_SQL)
+        con.execute(migrate.OTHER_WITH_REINVESTMENT_ISIN_SQL)  # idempotent
+    finally:
+        con.close()
+    stored = dict(_fetch("SELECT scheme_code, option_type FROM schemes"))
+    assert stored == {1: "IDCW", 2: "Other", 3: "Other", 4: "Growth", 5: "Other"}
+
+
+def test_the_daily_file_still_updates_names_and_plans(db_con):
+    """The daily file is today's word on a scheme: it keeps overwriting, as before."""
+    con = connection.get_connection()
+    try:
+        con.execute("INSERT INTO schemes (scheme_code, scheme_name, plan_type) VALUES (111111, 'Old name', 'Regular')")
+    finally:
+        con.close()
+    amfi_sync._merge_amfi_payload(
+        {111111: {"scheme_code": 111111, "scheme_name": "New name", "fund_house": "A", "category": "C",
+                  "plan_type": "Direct", "option_type": "Growth", "isin": "INF1", "isin_reinvestment": None}},
+        [(111111, datetime.date(2026, 11, 20), 10.0)], label="test daily")
+    con = connection.get_connection()
+    try:
+        assert con.execute("SELECT scheme_name, plan_type FROM schemes WHERE scheme_code = 111111").fetchone() == ("New name", "Direct")
+    finally:
+        con.close()
+
+
+def test_rows_dated_outside_the_asked_range_are_not_stored(db_con):
+    report = ("Scheme Code;Scheme Name;ISIN Div Payout/ISIN Growth;ISIN Div Reinvestment;Net Asset Value;Repurchase Price;Sale Price;Date\n"
+              "111111;Fund A;INF111;-;10.5;;;02-Jan-2018\n"
+              "111111;Fund A;INF111;-;10.6;;;03-Jan-2018\n"
+              "111111;Fund A;INF111;-;99.9;;;15-Jan-2018\n")
+    stats = {}
+    _, navs = amfi_sync.ingest_history_report(report, label="t", stats=stats,
+                                              date_range=(datetime.date(2018, 1, 1), datetime.date(2018, 1, 10)))
+    assert navs == 2
+    assert (stats["outside_range"], stats["distinct_dates"], stats["first_date"], stats["last_date"]) == (1, 2, "2018-01-02", "2018-01-03")
+    con = connection.get_connection()
+    try:
+        assert con.execute("SELECT max(nav_date) FROM nav_history").fetchone()[0] == datetime.date(2018, 1, 3)
+    finally:
+        con.close()

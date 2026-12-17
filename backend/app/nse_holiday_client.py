@@ -127,6 +127,17 @@ def _fetch() -> List[Dict[str, Any]]:
     return parse_calendar(trading, clearing)
 
 
+def cached_calendar() -> Optional[Dict[str, Any]]:
+    """The last good calendar if one is held within LAST_GOOD_MAX_AGE, without ever fetching:
+    for callers that must not wait on NSE (the NAV staleness check, read on every poll).
+    Deliberately not under _lock, which holiday_calendar() holds across its fetch: _good is
+    replaced whole (one reference assignment), so reading it unlocked is safe."""
+    good = _good
+    if good and time.monotonic() - good[0] < LAST_GOOD_MAX_AGE:
+        return good[1]
+    return None
+
+
 def holiday_calendar() -> Dict[str, Any]:
     """The calendar, from memory while fresh. Raises NseUnavailable when NSE fails and no
     good copy from within LAST_GOOD_MAX_AGE is held."""

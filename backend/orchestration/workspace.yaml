@@ -1,0 +1,7 @@
+# Where the web UI and the daemon find the jobs: the code server container, over gRPC.
+# Restarting only that container (a new image) loads new job code without touching either.
+load_from:
+  - grpc_server:
+      host: dagster-code
+      port: 4000
+      location_name: myfinonce

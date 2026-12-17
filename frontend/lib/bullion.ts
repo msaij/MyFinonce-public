@@ -1,5 +1,5 @@
 /**
- * Pure helpers for the Calculator page's Gold 999 and Silver 999 tiles (see lib/api/bullion.ts
+ * Pure helpers for the Tools page's Gold 999 and Silver 999 tiles (see lib/api/bullion.ts
  * for the data and components/calculator/BullionTile.tsx for the tile).
  */
 

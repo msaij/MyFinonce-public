@@ -177,11 +177,11 @@ def test_migrations_treat_everything_up_to_head_as_applied():
     assert migrate._applied_versions(set()) == set()
 
 
-def test_xirr_convention_is_portfolio_sims_365_25_day_year():
-    # Holdings reuses portfolio_sim.xirr (Compare & Simulate's solver), which uses
-    # 365.25-day years. Excel's XIRR uses 365, so it would print exactly 10.0000% here.
+def test_xirr_convention_is_excels_365_day_year():
+    # Holdings reuses portfolio_sim.xirr (Compare & Simulate's solver), which uses Excel's
+    # 365-day year, as CAMS/KFintech and AMC statements do: 10% over 365 days is 10.0000%.
     rate = portfolio_sim.xirr([(d(2023, 1, 1), -10000.0), (d(2024, 1, 1), 11000.0)])
-    assert rate == pytest.approx(1.1 ** (365.25 / 365) - 1, abs=1e-6)
+    assert rate == pytest.approx(0.10, abs=1e-9)
 
 
 # --- API on the test database --------------------------------------------------------

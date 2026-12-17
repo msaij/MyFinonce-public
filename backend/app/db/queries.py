@@ -48,13 +48,13 @@ did not):
 
 import datetime
 import re
-from typing import List, Optional, Tuple, Dict, Any
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 import pandas as pd
 import numpy as np
 import psycopg
 
-from app import costs_data, peer_ranking
+from app import costs_data, peer_ranking, plan_variant
 from app.db.connection import (
     get_connection,
     WRITE_LOCK,
@@ -66,14 +66,21 @@ from app.db.connection import (
     pyval as _pyval,
     write_staging_table as _write_staging_table,
 )
-from app.core.cache import cached
+from app.core.cache import MARKET_DATA_TTL_SECONDS, cached
 import logging
 
 logger = logging.getLogger(__name__)
 
+# The summary rebuild's pieces for a plan variant's name (app/plan_variant.py): whether AMFI's
+# name already says it, and the label that is added when it does not.
+_VARIANT_NAME_SQL = "'" + "|".join(rx for _, rx in plan_variant.SQL_RULES) + "'"
+_VARIANT_LABEL_SQL = ("CASE s.plan_variant "
+                      + " ".join(f"WHEN '{v}' THEN '{label}'" for v, label in plan_variant.LABELS.items())
+                      + " ELSE 'Other plan' END")
+
 # A fund occasionally resets its face value by a clean factor (e.g. a Liquid/Overnight
 # fund rebasing from Rs 1000 to Rs 100 per unit, or an ETF splitting units to track its
-# index price more directly) â€” a real, documented corporate-action-style event, not a
+# index price more directly) -- a real, documented corporate-action-style event, not a
 # data error. Left unadjusted, every return calculation spanning that date computes a
 # fake ~-90% (or +900%) "return" from the raw NAV ratio. No genuine one-day fund return
 # comes remotely close to these ratios, so any match is treated as a split.
@@ -84,6 +91,29 @@ _SPLIT_CANDIDATES = sorted(set(_SPLIT_FACTORS) | {round(1.0 / f, 10) for f in _S
 # candidate is still >=90% away from 1.0 (no-split), so this stays nowhere near a
 # plausible genuine one-day fund return.
 _SPLIT_TOLERANCE = 0.05
+#: A jump is undone when the NAV returns to within this factor of where it jumped from, the next
+#: NAV on: a split moves the level for good, an error AMFI publishes is corrected the next day.
+_SPLIT_REVERT_BAND = 1.10
+#: Only a step of 10x or more, either way, is applied on its own: no fund gains 900% or loses
+#: 90% in a day (a segregated portfolio aside, which is never a split). Smaller clean factors
+#: (2, 3, 4, 5 and their inverses) are as often a credit write-down or recovery, and wait for a
+#: person (see find_nav_split_events).
+_SPLIT_AUTO_BELOW = 0.1 + 1e-9
+_SPLIT_AUTO_ABOVE = 10.0 - 1e-9
+#: Past this, a jump crosses a silence, not a closure: no split is applied across it.
+_SPLIT_MAX_SILENCE_DAYS = 31
+#: A debt fund's unit change lands within this of its exact factor (a debt fund moves under
+#: 0.1% on an ordinary day), or resets the NAV to a round face value.
+_SPLIT_EXACT_DEBT = 0.0025
+_FACE_VALUES = (10.0, 100.0, 1000.0)
+
+
+def _exact_unit_change(ratio: float, nominal: float, nav: float) -> bool:
+    """A step that only a change of unit size explains: within _SPLIT_EXACT_DEBT of its clean
+    factor, or a NAV reset to Rs 10, 100 or 1000 to the paisa."""
+    return (abs(ratio / nominal - 1.0) <= _SPLIT_EXACT_DEBT
+            or any(abs(nav / face - 1.0) <= 0.0005 for face in _FACE_VALUES))
+
 
 def _redacted_dsn() -> str:
     """The database DSN with any password removed, for display. get_database_stats()
@@ -111,113 +141,234 @@ def _configure_parallel_planner(con, num_workers: int = 2) -> None:
 FULL_SPLIT_SCAN_TIMEOUT = "15min"
 
 
-def normalize_nav_splits(since: Optional[datetime.date] = None) -> int:
-    """Serialized via WRITE_LOCK â€” see refresh_summary_table().
+def record_nav_split_events(since: Optional[datetime.date] = None) -> Dict[str, int]:
+    """Detects unit splits and face-value changes and RECORDS them in nav_split_events.
+    nav_history is never written: it holds NAVs exactly as AMFI publishes them, and returns
+    are computed from the nav_adjusted view, which applies every 'applied' event.
 
-    `since` limits detection to NAVs dated on or after it (an index range on nav_date, a
-    second or two); None scans all history under FULL_SPLIT_SCAN_TIMEOUT. Adjustment always
-    covers every earlier row of an affected scheme, whatever the scan window."""
+    Serialized via WRITE_LOCK, like every write the summary rebuild reads. `since` limits
+    detection to NAVs dated on or after it (an index range on nav_date, a second or two);
+    None scans all history under FULL_SPLIT_SCAN_TIMEOUT. An event already recorded is left
+    as it is -- above all one a person has decided -- so running this again changes nothing.
+
+    Returns how many events were newly recorded as 'applied' and as 'review'."""
     with WRITE_LOCK:
-        return _normalize_nav_splits_impl(since)
+        con = get_connection()
+        try:
+            if since is None:
+                # Session-level; the pool's reset (RESET ALL) restores the 60s default before
+                # the connection is lent out again.
+                con.execute(f"SET statement_timeout = '{FULL_SPLIT_SCAN_TIMEOUT}'")
+            events = find_nav_split_events(con, since)
+            if not events:
+                return {"applied": 0, "review": 0}
+            con.begin()
+            inserted = insert_nav_split_events(con, events, source="auto")
+            con.commit()
+        except Exception:
+            try:
+                con.rollback()
+            except Exception:
+                pass
+            raise
+        finally:
+            con.close()
+    counts = {"applied": inserted.count("applied"), "review": inserted.count("review")}
+    if counts["applied"] or counts["review"]:
+        logger.info(f"NAV splits: recorded {counts['applied']} applied and {counts['review']} for review.")
+        invalidate_database_stats_cache()
+    return counts
 
-def find_nav_split_events(con, since: Optional[datetime.date] = None) -> List[Dict[str, Any]]:
-    """Unit-split / face-value-reset events still unadjusted in nav_history.
 
-    Detection runs in the database rather than pandas: the old implementation pulled every
-    NAV row into a DataFrame to compute one ratio column, which at 27M rows is a few GB and
-    got the container OOM-killed -- so the normalizer could not be run at all on real data.
-    Postgres computes the same lag() ratio over an index scan and returns only the handful
-    of rows that match.
+def insert_nav_split_events(con, events: List[Dict[str, Any]], source: str) -> List[str]:
+    """Records `events` (find_nav_split_events' shape) on `con`, inside the caller's
+    transaction. An event a person has decided is never changed. One recorded by the detector
+    takes the detector's latest verdict: a jump on the latest NAV cannot yet be told from an
+    error AMFI corrects the next day, and once that next NAV undoes it, it is rejected.
+    Returns the status of each newly recorded event (not of one updated)."""
+    if not events:
+        return []
+    rows = con.execute(
+        """
+        INSERT INTO nav_split_events (scheme_code, split_date, prev_nav_date, prev_nav, nav, ratio,
+                                      nominal_factor, status, source, reason)
+        SELECT * FROM unnest(%s::bigint[], %s::date[], %s::date[], %s::float8[], %s::float8[],
+                             %s::float8[], %s::float8[], %s::text[], %s::text[], %s::text[])
+        ON CONFLICT (scheme_code, split_date) DO UPDATE
+            SET status = EXCLUDED.status, reason = EXCLUDED.reason, detected_at = now()
+            WHERE nav_split_events.source IN ('auto', 'restore') AND nav_split_events.decided_at IS NULL
+              AND nav_split_events.status IS DISTINCT FROM EXCLUDED.status
+        RETURNING status, (xmax = 0) AS inserted
+        """,
+        ([e["scheme_code"] for e in events], [e["split_date"] for e in events],
+         [e["prev_nav_date"] for e in events], [e["prev_nav"] for e in events],
+         [e["nav"] for e in events], [e["ratio"] for e in events],
+         [e["nominal_factor"] for e in events], [e["status"] for e in events],
+         [source] * len(events), [e["reason"] for e in events]),
+    ).fetchall()
+    updated = [r[0] for r in rows if not r[1]]
+    if updated:
+        logger.info(f"NAV splits: {len(updated)} recorded event(s) changed to {sorted(set(updated))} on newer NAVs.")
+    return [r[0] for r in rows if r[1]]
 
-    A "segregated portfolio" (a side-pocket created when a debt scheme's paper defaults)
-    settles with a lump-sum recovery distribution that can land near a clean ratio -- a
-    one-time payout, not a redenomination. Back-adjusting one would fabricate continuous
-    history, so those schemes are excluded by name."""
+
+def find_nav_split_events(con, since: Optional[datetime.date] = None,
+                          scheme_codes: Optional[List[int]] = None) -> List[Dict[str, Any]]:
+    """Unit-split / face-value-change candidates in nav_history: each NAV that sits a clean
+    factor (_SPLIT_FACTORS, within _SPLIT_TOLERANCE) away from the scheme's previous NAV.
+
+    Compared with the previous POSITIVE NAV: a zero is a placeholder AMFI's history carries
+    on some days, and compared with it a split beside one was invisible -- Tata Ultra Short
+    to Short Term Fund consolidated Rs 10 units into Rs 1000 on 2012-07-03, the day after a
+    zero, and its 100x step stood as a +40,935% return.
+
+    Every candidate is decided here, by evidence; none waits on a person (a person can still
+    apply or reject any one on Data Management, and that decision is never overwritten).
+    Applied unless the evidence says it is not a change of unit size; otherwise 'rejected',
+    with the reason, and AMFI's figures stand as published:
+      * undone by the next NAV, or undoing the jump before it: an error AMFI published and
+        corrected (Quant Large & Mid Cap, 2015-05-27);
+      * a segregated portfolio: a recovery payout, never a redenomination;
+      * across more than _SPLIT_MAX_SILENCE_DAYS without a NAV: not one continuous series
+        (two Escorts FMPs came back after six years at twice their 2009 NAV, which is growth);
+        across a shorter gap, only a 10x-or-larger step is applied;
+      * a step under 10x either way in a DEBT fund that is not exactly a unit change
+        (_exact_unit_change): a credit write-down or recovery (DHFL Pramerica Floating Rate,
+        x0.516 on 2019-06-04). Every other class cannot halve or double in a day, so there
+        such a step is a change of unit size (Motilal Oswal's ETFs, x0.2 on 2022-08-16).
+
+    Runs in the database: Postgres computes the lag() ratio over an index scan and returns
+    only the rows that match. A windowed scan (`since`) still compares its first day with the
+    NAV before it; `scheme_codes` limits the scan to those funds."""
     candidates = sorted({float(f) for f in _SPLIT_CANDIDATES})
+    # Two NAVs before the window's first: its first day is compared with the one before it, and
+    # a reversal there with the one before that.
+    look_back = since - datetime.timedelta(days=3 * WINDOW_ANCHOR_MAX_GAP_DAYS) if since else None
     rows = con.execute(
         """
         WITH ratios AS (
-            SELECT n.scheme_code, n.nav_date,
-                   n.nav / NULLIF(lag(n.nav) OVER (PARTITION BY n.scheme_code ORDER BY n.nav_date), 0) AS ratio
+            SELECT n.scheme_code, n.nav_date, n.nav,
+                   lag(n.nav_date) OVER w AS prev_nav_date,
+                   lag(n.nav) OVER w AS prev_nav,
+                   lag(n.nav_date, 2) OVER w AS prev2_date,
+                   lag(n.nav, 2) OVER w AS prev2_nav,
+                   lead(n.nav_date) OVER w AS next_date,
+                   lead(n.nav) OVER w AS next_nav
             FROM nav_history n
-            WHERE (%s::date IS NULL OR n.nav_date >= %s::date)
+            WHERE n.nav > 0 AND (%(look_back)s::date IS NULL OR n.nav_date >= %(look_back)s::date)
+              AND (%(codes)s::bigint[] IS NULL OR n.scheme_code = ANY(%(codes)s::bigint[]))
+            WINDOW w AS (PARTITION BY n.scheme_code ORDER BY n.nav_date)
         )
-        SELECT r.scheme_code, r.nav_date, r.ratio
+        SELECT r.scheme_code, r.nav_date, r.prev_nav_date, r.prev_nav, r.nav, r.nav / r.prev_nav AS ratio,
+               c.v AS nominal_factor, r.nav_date - r.prev_nav_date AS gap_days,
+               s.scheme_name ILIKE '%%segregat%%' AS segregated, s.scheme_name, s.category, st.broad_category,
+               -- The next NAV goes back to where this one jumped from: the jump was undone.
+               COALESCE(r.next_date - r.nav_date <= %(gap)s
+                        AND abs(ln(r.next_nav / r.prev_nav)) < ln(%(revert)s), false) AS reverted,
+               -- This NAV goes back to where the one before it jumped from: it undoes that jump.
+               COALESCE(r.prev_nav_date - r.prev2_date <= %(gap)s
+                        AND abs(ln(r.nav / r.prev2_nav)) < ln(%(revert)s), false) AS undoes
         FROM ratios r
         JOIN schemes s ON s.scheme_code = r.scheme_code
-        WHERE r.ratio IS NOT NULL
-          AND s.scheme_name NOT ILIKE '%%segregat%%'
-          AND EXISTS (
-              SELECT 1 FROM unnest(%s::double precision[]) AS c(v)
-              WHERE abs(r.ratio - c.v) / c.v < %s
-          )
+        LEFT JOIN summary_table st ON st.scheme_code = r.scheme_code
+        CROSS JOIN LATERAL (
+            SELECT v FROM unnest(%(candidates)s::double precision[]) AS c(v)
+            WHERE abs(r.nav / r.prev_nav - c.v) / c.v < %(tolerance)s
+            ORDER BY abs(r.nav / r.prev_nav - c.v) / c.v LIMIT 1
+        ) c
+        WHERE r.prev_nav IS NOT NULL
+          AND (%(since)s::date IS NULL OR r.nav_date >= %(since)s::date)
         ORDER BY r.scheme_code, r.nav_date
         """,
-        (since, since, candidates, _SPLIT_TOLERANCE),
+        {"look_back": look_back, "since": since, "candidates": candidates, "tolerance": _SPLIT_TOLERANCE,
+         "gap": WINDOW_ANCHOR_MAX_GAP_DAYS, "revert": _SPLIT_REVERT_BAND,
+         "codes": [int(c) for c in scheme_codes] if scheme_codes is not None else None},
     ).fetchall()
-    return [{"scheme_code": int(r[0]), "nav_date": r[1], "ratio": float(r[2])} for r in rows]
+    from app.classification import broad_category_of, classify
+
+    events = []
+    for (code, day, prev_day, prev_nav, nav, ratio, nominal, gap, segregated, name, category, broad,
+         reverted, undoes) in rows:
+        status, reason = "applied", None
+        large = not (_SPLIT_AUTO_BELOW < nominal < _SPLIT_AUTO_ABOVE)
+        if reverted or undoes:
+            # A split is a lasting change of level; a figure that is undone the next day is
+            # an error AMFI published and then corrected. Quant Large & Mid Cap published a
+            # wrong NAV on 2015-05-27: the step back the next day (x0.524) passes for 1:2, and
+            # applied as a split it halved nine years of the fund's history.
+            status, reason = "rejected", ("Undone by the next NAV: a figure AMFI published in error, not a change of unit size."
+                                          if reverted else "Undoes the jump before it: AMFI correcting an error, not a change of unit size.")
+        elif segregated:
+            # Never a split: recorded as rejected, with its reason, so it is on record and can
+            # still be applied by hand, without waiting on anyone.
+            status, reason = "rejected", "Segregated portfolio: a recovery payout, not a change of unit size."
+        elif gap > _SPLIT_MAX_SILENCE_DAYS:
+            # Whether value carried across months of silence nobody can know from the NAVs
+            # (Nippon India Money Market: Rs 10.00 in 2010, Rs 1000.00 in 2012). AMFI's figures
+            # stand; no return is ever measured across such a gap (rankings, the class index).
+            status, reason = "rejected", (f"{gap} days since the previous NAV: not one continuous series, "
+                                          "so AMFI's figures stand as published.")
+        elif gap > WINDOW_ANCHOR_MAX_GAP_DAYS and not large:
+            status, reason = "rejected", (f"A x{ratio:.4f} step across {gap} days without a NAV: as likely a real "
+                                          "move as a change of unit size, so AMFI's figures stand.")
+        elif (not large and classify(category, broad or broad_category_of(category), name) == "Debt"
+              and not _exact_unit_change(ratio, nominal, nav)):
+            # Only a fund holding credit risk can lose half its value in a day: DHFL Pramerica
+            # Floating Rate fell x0.516 on 2019-06-04, a write-down. A debt fund moves under
+            # 0.1% on an ordinary day, so a real unit change lands almost exactly on its factor
+            # (Sundaram Short Term Debt, x0.5000 on 2013-12-24). Applied, a write-down would
+            # vanish from every return.
+            status, reason = "rejected", (f"A x{ratio:.4f} step in a debt fund, not exactly a unit change: "
+                                          "a credit write-down or recovery, a real loss or gain.")
+        events.append({"scheme_code": int(code), "split_date": day, "prev_nav_date": prev_day,
+                       "prev_nav": float(prev_nav), "nav": float(nav), "ratio": float(ratio),
+                       "nominal_factor": float(nominal), "status": status, "reason": reason})
+    return events
 
 
-def _normalize_nav_splits_impl(since: Optional[datetime.date] = None) -> int:
-    """Detects unit-split/face-value-reset events in nav_history and back-adjusts every
-    NAV before the split date by the split's own measured ratio, so the series is
-    continuous for return calculations -- the same "split-adjusted price" convention
-    every stock/ETF data provider uses. Only ever multiplies real, already-published NAVs
-    by a precisely measured factor; never invents a value. Idempotent: once adjusted, the
-    boundary ratio settles near 1.0 and is never re-flagged on a later run.
+NAV_SPLIT_STATUSES = ("applied", "review", "rejected")
 
-    Returns the number of NAV rows rewritten."""
+
+def list_nav_split_events(status: Optional[str] = None, limit: int = 500) -> Dict[str, Any]:
+    """Recorded splits, those awaiting a decision first, then newest first: with the fund's
+    name so a person can judge each, and how many there are of each status."""
     con = get_connection()
     try:
-        if since is None:
-            # Session-level, so it also covers the UPDATE below; the pool's reset (RESET ALL)
-            # restores the 60s default before the connection is lent out again.
-            con.execute(f"SET statement_timeout = '{FULL_SPLIT_SCAN_TIMEOUT}'")
-        events = find_nav_split_events(con, since)
-        if not events:
-            return 0
-        scheme_codes = sorted({e["scheme_code"] for e in events})
-        # One row per (scheme, split date, ratio); every NAV strictly before a split date
-        # is multiplied by the product of the ratios of all later splits for that scheme.
-        # exp(sum(ln(ratio))) is that product -- every ratio here is positive by
-        # construction, so the log is always defined.
-        con.begin()
-        con.execute("DROP TABLE IF EXISTS stg_nav_splits")
-        con.execute("CREATE TEMP TABLE stg_nav_splits (scheme_code INTEGER, split_date DATE, ratio DOUBLE PRECISION)")
-        con.executemany(
-            "INSERT INTO stg_nav_splits (scheme_code, split_date, ratio) VALUES (%s, %s, %s)",
-            [(e["scheme_code"], e["nav_date"], e["ratio"]) for e in events],
-        )
-        changed = con.execute(
+        rows = _fetchdf(con.execute(
             """
-            UPDATE nav_history n
-            SET nav = round((n.nav * f.factor)::numeric, 4)
-            FROM (
-                SELECT h.scheme_code, h.nav_date, exp(sum(ln(e.ratio))) AS factor
-                FROM nav_history h
-                JOIN stg_nav_splits e
-                  ON e.scheme_code = h.scheme_code AND e.split_date > h.nav_date
-                WHERE h.scheme_code = ANY(%s)
-                GROUP BY h.scheme_code, h.nav_date
-            ) f
-            WHERE f.scheme_code = n.scheme_code AND f.nav_date = n.nav_date
-            """,
-            (scheme_codes,),
-        ).rowcount
-        con.execute("DROP TABLE IF EXISTS stg_nav_splits")
-        con.commit()
-    except Exception:
-        try:
-            con.rollback()
-        except Exception:
-            pass
-        raise
+            SELECT e.scheme_code, s.scheme_name, s.plan_type, s.option_type, e.split_date,
+                   e.prev_nav_date, e.prev_nav, e.nav, e.ratio, e.nominal_factor, e.status, e.source,
+                   e.reason, e.detected_at, e.decided_at
+            FROM nav_split_events e LEFT JOIN schemes s ON s.scheme_code = e.scheme_code
+            WHERE %(status)s::text IS NULL OR e.status = %(status)s
+            ORDER BY (e.status = 'review') DESC, e.split_date DESC, e.scheme_code
+            LIMIT %(limit)s
+            """, {"status": status, "limit": int(limit)}))
+        counts = dict(con.execute("SELECT status, count(*) FROM nav_split_events GROUP BY status").fetchall())
     finally:
         con.close()
-    print(f"NAV split normalization: adjusted {changed:,} historical NAV rows "
-          f"across {len({e['scheme_code'] for e in events})} scheme(s).")
-    invalidate_database_stats_cache()
-    return changed
+    return {"events": rows.to_dict("records"), "counts": {s: int(counts.get(s, 0)) for s in NAV_SPLIT_STATUSES}}
+
+
+def decide_nav_split_event(scheme_code: int, split_date: datetime.date, status: str) -> bool:
+    """A person's decision on a recorded split: 'applied' (nav_adjusted applies it) or
+    'rejected' (it does not). Changes nav_split_events only -- never a NAV -- and detection
+    never overwrites it. The caller rebuilds the summary, whose returns read the change.
+    False when there is no such event."""
+    if status not in ("applied", "rejected"):
+        raise ValueError(f"A decision is 'applied' or 'rejected', not {status!r}")
+    with WRITE_LOCK:
+        con = get_connection()
+        try:
+            changed = con.execute(
+                "UPDATE nav_split_events SET status = %s, source = 'manual', decided_at = now() "
+                "WHERE scheme_code = %s AND split_date = %s",
+                (status, int(scheme_code), split_date)).rowcount
+        finally:
+            con.close()
+    if changed:
+        logger.info(f"NAV split {scheme_code} {split_date}: marked {status} by hand.")
+    return bool(changed)
 
 
 def refresh_summary_table():
@@ -236,64 +387,75 @@ def _refresh_summary_table_impl():
     # of the rebuild every read endpoint querying summary_table saw no table at
     # all. With the UI polling several endpoints every 5s and this running after
     # each sync and each backfill chunk, that window got hit regularly.
-    con.begin()
-    con.execute("DROP TABLE IF EXISTS summary_table")
-    # Explicit schema, not `CREATE TABLE ... AS SELECT`: CTAS derives column types
-    # from the query's output expressions, so a computed column's type depends on
-    # what the planner inferred that day. Declaring the schema up front and then
-    # INSERT INTO ... SELECT pins the types the readers below expect, which keeps
-    # DATE columns coming back as datetime.date and the float columns as floats
-    # rather than occasionally numeric/Decimal.
-    con.execute("""
-        CREATE TABLE summary_table (
-            scheme_code BIGINT,
-            scheme_name TEXT,
-            fund_house TEXT,
-            category TEXT,
-            broad_category TEXT,
-            plan_type TEXT,
-            option_type TEXT,
-            isin TEXT,
-            expense_ratio DOUBLE PRECISION,
-            ter_status TEXT,
-            ter_source TEXT,
-            ter_source_url TEXT,
-            ter_as_of_date DATE,
-            ter_base_expense_ratio DOUBLE PRECISION,
-            ter_brokerage_cost_pct DOUBLE PRECISION,
-            ter_transaction_cost_pct DOUBLE PRECISION,
-            ter_statutory_levies_pct DOUBLE PRECISION,
-            latest_date DATE,
-            latest_nav DOUBLE PRECISION,
-            -- The NAV the 1-day figures are measured against, kept rather than
-            -- discarded once change_1d_pct is derived from it. Holdings needs the
-            -- rupee move of a position, units x (latest_nav - nav_1d_ago); rebuilding
-            -- yesterday's NAV from a percentage rounded to 4 dp loses paise per fund.
-            nav_1d_ago DOUBLE PRECISION,
-            -- BOOLEAN, not the INTEGER this was under SQLite: a comparison there
-            -- evaluated to 0/1, so the column held an int. In PostgreSQL
-            -- `a >= b` is a genuine boolean and inserting it into an integer
-            -- column is a hard DatatypeMismatch, not a silent coercion. Storing
-            -- the real type is better than casting to int at both ends --
-            -- consumers now say `WHERE is_active` instead of `= 1`.
-            is_active BOOLEAN,
-            change_1d_pct DOUBLE PRECISION,
-            return_7d_pct DOUBLE PRECISION,
-            return_30d_pct DOUBLE PRECISION,
-            return_90d_pct DOUBLE PRECISION,
-            return_1y_pct DOUBLE PRECISION,
-            return_3y_pct DOUBLE PRECISION,
-            return_5y_pct DOUBLE PRECISION,
-            return_10y_pct DOUBLE PRECISION,
-            return_1y DOUBLE PRECISION,
-            return_3y DOUBLE PRECISION,
-            return_5y DOUBLE PRECISION,
-            return_10y DOUBLE PRECISION,
-            high_52w DOUBLE PRECISION,
-            low_52w DOUBLE PRECISION,
-            dist_from_52w_high_pct DOUBLE PRECISION
-        )
-    """)
+    try:
+        con.begin()
+        con.execute("DROP TABLE IF EXISTS summary_table")
+        # Explicit schema, not `CREATE TABLE ... AS SELECT`: CTAS derives column types
+        # from the query's output expressions, so a computed column's type depends on
+        # what the planner inferred that day. Declaring the schema up front and then
+        # INSERT INTO ... SELECT pins the types the readers below expect, which keeps
+        # DATE columns coming back as datetime.date and the float columns as floats
+        # rather than occasionally numeric/Decimal.
+        con.execute("""
+            CREATE TABLE summary_table (
+                scheme_code BIGINT,
+                scheme_name TEXT,
+                fund_house TEXT,
+                category TEXT,
+                broad_category TEXT,
+                plan_type TEXT,
+                option_type TEXT,
+                isin TEXT,
+                expense_ratio DOUBLE PRECISION,
+                ter_status TEXT,
+                ter_source TEXT,
+                ter_source_url TEXT,
+                ter_as_of_date DATE,
+                ter_base_expense_ratio DOUBLE PRECISION,
+                ter_brokerage_cost_pct DOUBLE PRECISION,
+                ter_transaction_cost_pct DOUBLE PRECISION,
+                ter_statutory_levies_pct DOUBLE PRECISION,
+                latest_date DATE,
+                latest_nav DOUBLE PRECISION,
+                -- The NAV the 1-day figures are measured against, kept rather than
+                -- discarded once change_1d_pct is derived from it. Holdings needs the
+                -- rupee move of a position, units x (latest_nav - nav_1d_ago); rebuilding
+                -- yesterday's NAV from a percentage rounded to 4 dp loses paise per fund.
+                nav_1d_ago DOUBLE PRECISION,
+                -- BOOLEAN, not the INTEGER this was under SQLite: a comparison there
+                -- evaluated to 0/1, so the column held an int. In PostgreSQL
+                -- `a >= b` is a genuine boolean and inserting it into an integer
+                -- column is a hard DatatypeMismatch, not a silent coercion. Storing
+                -- the real type is better than casting to int at both ends --
+                -- consumers now say `WHERE is_active` instead of `= 1`.
+                is_active BOOLEAN,
+                change_1d_pct DOUBLE PRECISION,
+                return_7d_pct DOUBLE PRECISION,
+                return_30d_pct DOUBLE PRECISION,
+                return_90d_pct DOUBLE PRECISION,
+                return_1y_pct DOUBLE PRECISION,
+                return_3y_pct DOUBLE PRECISION,
+                return_5y_pct DOUBLE PRECISION,
+                return_10y_pct DOUBLE PRECISION,
+                high_52w DOUBLE PRECISION,
+                low_52w DOUBLE PRECISION,
+                dist_from_52w_high_pct DOUBLE PRECISION,
+                -- Unclaimed, bonus or legacy plan (app/plan_variant.py), NULL for the fund
+                -- as investors buy it. Such a plan still publishes, so it stays is_active;
+                -- every peer group, median and ranking leaves it out by this column.
+                plan_variant TEXT
+            )
+        """)
+    except Exception:
+        # The DROP waits behind any long reader of summary_table and can time out; ending
+        # the transaction and returning the connection here keeps that from leaving an
+        # open transaction on a pooled connection until garbage collection.
+        try:
+            con.rollback()
+        except Exception:
+            pass
+        con.close()
+        raise
     _summary_sql = """
         INSERT INTO summary_table (
             scheme_code, scheme_name, fund_house, category, broad_category, plan_type,
@@ -302,8 +464,7 @@ def _refresh_summary_table_impl():
             ter_transaction_cost_pct, ter_statutory_levies_pct,
             latest_date, latest_nav, nav_1d_ago, is_active, change_1d_pct, return_7d_pct,
             return_30d_pct, return_90d_pct, return_1y_pct, return_3y_pct, return_5y_pct, return_10y_pct,
-            return_1y, return_3y, return_5y, return_10y,
-            high_52w, low_52w, dist_from_52w_high_pct
+            high_52w, low_52w, dist_from_52w_high_pct, plan_variant
         )
         WITH db_freshness AS (
             SELECT MAX(nav_date) as global_max_date FROM nav_history
@@ -313,7 +474,7 @@ def _refresh_summary_table_impl():
             FROM schemes s
             CROSS JOIN LATERAL (
                 SELECT nav_date as latest_date, nav as latest_nav
-                FROM nav_history
+                FROM nav_adjusted
                 WHERE scheme_code = s.scheme_code
                 ORDER BY nav_date DESC
                 LIMIT 1
@@ -324,7 +485,7 @@ def _refresh_summary_table_impl():
             FROM latest_nav l, db_freshness f
             CROSS JOIN LATERAL (
                 SELECT nav as nav_1d_ago
-                FROM nav_history
+                FROM nav_adjusted
                 WHERE scheme_code = l.scheme_code AND nav_date < l.latest_date
                 ORDER BY nav_date DESC
                 LIMIT 1
@@ -336,12 +497,16 @@ def _refresh_summary_table_impl():
         -- The nearest NAV on EITHER side used to be taken from a wide band (330..420 days for
         -- 1Y), so a fund 342 days old reported its since-launch return as a "1-year" return
         -- (52 live schemes) and was ranked beside real one-year records; ties had no order.
+        -- 7D/30D/90D are day counts, as labelled. 1Y/3Y/5Y/10Y go back to the same CALENDAR
+        -- date N years earlier, as AMFI and fact sheets do. They were fixed day counts (365,
+        -- 1095, ...), which a leap day pushes a day too late: on 2026-11-23 the 3Y figure of
+        -- 5,716 of 6,418 funds started on 21 Nov 2023 instead of 20 Nov, up to 8.58 points off.
         nav_7d AS (
             SELECT l.scheme_code, n7.nav as nav_7d_ago
             FROM latest_nav l, db_freshness f
             CROSS JOIN LATERAL (
                 SELECT nav
-                FROM nav_history
+                FROM nav_adjusted
                 WHERE scheme_code = l.scheme_code
                   AND nav_date <= (l.latest_date - 7)
                   AND nav_date >= (l.latest_date - 11)
@@ -355,7 +520,7 @@ def _refresh_summary_table_impl():
             FROM latest_nav l, db_freshness f
             CROSS JOIN LATERAL (
                 SELECT nav
-                FROM nav_history
+                FROM nav_adjusted
                 WHERE scheme_code = l.scheme_code
                   AND nav_date <= (l.latest_date - 30)
                   AND nav_date >= (l.latest_date - 37)
@@ -369,7 +534,7 @@ def _refresh_summary_table_impl():
             FROM latest_nav l, db_freshness f
             CROSS JOIN LATERAL (
                 SELECT nav
-                FROM nav_history
+                FROM nav_adjusted
                 WHERE scheme_code = l.scheme_code
                   AND nav_date <= (l.latest_date - 90)
                   AND nav_date >= (l.latest_date - 100)
@@ -383,10 +548,10 @@ def _refresh_summary_table_impl():
             FROM latest_nav l, db_freshness f
             CROSS JOIN LATERAL (
                 SELECT nav
-                FROM nav_history
+                FROM nav_adjusted
                 WHERE scheme_code = l.scheme_code
-                  AND nav_date <= (l.latest_date - 365)
-                  AND nav_date >= (l.latest_date - 375)
+                  AND nav_date <= (l.latest_date - interval '1 year')::date
+                  AND nav_date >= (l.latest_date - interval '1 year')::date - 10
                 ORDER BY nav_date DESC
                 LIMIT 1
             ) n1y
@@ -397,10 +562,10 @@ def _refresh_summary_table_impl():
             FROM latest_nav l, db_freshness f
             CROSS JOIN LATERAL (
                 SELECT nav
-                FROM nav_history
+                FROM nav_adjusted
                 WHERE scheme_code = l.scheme_code
-                  AND nav_date <= (l.latest_date - 1095)
-                  AND nav_date >= (l.latest_date - 1110)
+                  AND nav_date <= (l.latest_date - interval '3 years')::date
+                  AND nav_date >= (l.latest_date - interval '3 years')::date - 15
                 ORDER BY nav_date DESC
                 LIMIT 1
             ) n3y
@@ -411,10 +576,10 @@ def _refresh_summary_table_impl():
             FROM latest_nav l, db_freshness f
             CROSS JOIN LATERAL (
                 SELECT nav
-                FROM nav_history
+                FROM nav_adjusted
                 WHERE scheme_code = l.scheme_code
-                  AND nav_date <= (l.latest_date - 1826)
-                  AND nav_date >= (l.latest_date - 1841)
+                  AND nav_date <= (l.latest_date - interval '5 years')::date
+                  AND nav_date >= (l.latest_date - interval '5 years')::date - 15
                 ORDER BY nav_date DESC
                 LIMIT 1
             ) n5y
@@ -425,10 +590,10 @@ def _refresh_summary_table_impl():
             FROM latest_nav l, db_freshness f
             CROSS JOIN LATERAL (
                 SELECT nav
-                FROM nav_history
+                FROM nav_adjusted
                 WHERE scheme_code = l.scheme_code
-                  AND nav_date <= (l.latest_date - 3652)
-                  AND nav_date >= (l.latest_date - 3672)
+                  AND nav_date <= (l.latest_date - interval '10 years')::date
+                  AND nav_date >= (l.latest_date - interval '10 years')::date - 20
                 ORDER BY nav_date DESC
                 LIMIT 1
             ) n10y
@@ -439,13 +604,18 @@ def _refresh_summary_table_impl():
                 nh.scheme_code,
                 MAX(nh.nav) as high_52w,
                 MIN(nh.nav) as low_52w
-            FROM nav_history nh, db_freshness f
+            FROM nav_adjusted nh, db_freshness f
             WHERE nh.nav_date >= (f.global_max_date - 365)
             GROUP BY nh.scheme_code
         )
         SELECT
             s.scheme_code,
-            s.scheme_name,
+            -- A variant's label joins the name it is listed and searched by, unless AMFI's
+            -- own name already says it: the daily file names an unclaimed plan just
+            -- "Invesco India Liquid Fund". schemes.scheme_name stays AMFI's, for matching.
+            CASE WHEN s.plan_variant IS NOT NULL AND s.scheme_name !~* {_VARIANT_NAME_SQL}
+                 THEN s.scheme_name || ' - ' || {_VARIANT_LABEL_SQL}
+                 ELSE s.scheme_name END AS scheme_name,
             s.fund_house,
             s.category,
             CASE
@@ -497,17 +667,10 @@ def _refresh_summary_table_impl():
                  THEN ROUND((((l.latest_nav - n5y.nav_5y_ago) / NULLIF(n5y.nav_5y_ago, 0) * 100.0))::numeric, 4)::double precision END as return_5y_pct,
             CASE WHEN l.latest_date >= (f.global_max_date - 30)
                  THEN ROUND((((l.latest_nav - n10y.nav_10y_ago) / NULLIF(n10y.nav_10y_ago, 0) * 100.0))::numeric, 4)::double precision END as return_10y_pct,
-            CASE WHEN l.latest_date >= (f.global_max_date - 30)
-                 THEN ROUND((((l.latest_nav - n1y.nav_1y_ago) / NULLIF(n1y.nav_1y_ago, 0) * 100.0))::numeric, 4)::double precision END as return_1y,
-            CASE WHEN l.latest_date >= (f.global_max_date - 30)
-                 THEN ROUND((((l.latest_nav - n3y.nav_3y_ago) / NULLIF(n3y.nav_3y_ago, 0) * 100.0))::numeric, 4)::double precision END as return_3y,
-            CASE WHEN l.latest_date >= (f.global_max_date - 30)
-                 THEN ROUND((((l.latest_nav - n5y.nav_5y_ago) / NULLIF(n5y.nav_5y_ago, 0) * 100.0))::numeric, 4)::double precision END as return_5y,
-            CASE WHEN l.latest_date >= (f.global_max_date - 30)
-                 THEN ROUND((((l.latest_nav - n10y.nav_10y_ago) / NULLIF(n10y.nav_10y_ago, 0) * 100.0))::numeric, 4)::double precision END as return_10y,
             st.high_52w,
             st.low_52w,
-            ROUND((((l.latest_nav - st.high_52w) / NULLIF(st.high_52w, 0) * 100.0))::numeric, 4)::double precision as dist_from_52w_high_pct
+            ROUND((((l.latest_nav - st.high_52w) / NULLIF(st.high_52w, 0) * 100.0))::numeric, 4)::double precision as dist_from_52w_high_pct,
+            s.plan_variant
         FROM schemes s
         JOIN latest_nav l ON s.scheme_code = l.scheme_code
         CROSS JOIN db_freshness f
@@ -520,7 +683,7 @@ def _refresh_summary_table_impl():
         LEFT JOIN nav_5y n5y ON s.scheme_code = n5y.scheme_code
         LEFT JOIN nav_10y n10y ON s.scheme_code = n10y.scheme_code
         LEFT JOIN stats_52w st ON s.scheme_code = st.scheme_code;
-    """
+    """.replace("{_VARIANT_NAME_SQL}", _VARIANT_NAME_SQL).replace("{_VARIANT_LABEL_SQL}", _VARIANT_LABEL_SQL)
     try:
         _execute_with_conflict_retry(con, _summary_sql)
         con.execute("CREATE INDEX IF NOT EXISTS idx_summary_scheme_code ON summary_table(scheme_code);")
@@ -532,11 +695,16 @@ def _refresh_summary_table_impl():
         con.execute("CREATE INDEX IF NOT EXISTS idx_summary_active_cat ON summary_table(is_active, category);")
         con.execute("CREATE INDEX IF NOT EXISTS idx_summary_perf_cov ON summary_table(category, is_active) INCLUDE (scheme_code, scheme_name, return_1y_pct, return_3y_pct, return_5y_pct, return_10y_pct);")
         con.execute("ALTER TABLE summary_table SET (parallel_workers = 4);")
+        # In a savepoint: any failed statement aborts the whole PostgreSQL transaction, so a
+        # bare try/except here would have let the commit below quietly roll the rebuild back
+        # (CREATE EXTENSION fails for a non-superuser role on a database without it).
+        con.execute("SAVEPOINT prewarm")
         try:
             con.execute("CREATE EXTENSION IF NOT EXISTS pg_prewarm;")
             con.execute("SELECT pg_prewarm('summary_table');")
+            con.execute("RELEASE SAVEPOINT prewarm")
         except Exception:
-            pass
+            con.execute("ROLLBACK TO SAVEPOINT prewarm")
         con.commit()
     except Exception:
         try:
@@ -545,7 +713,7 @@ def _refresh_summary_table_impl():
             pass
         raise
     finally:
-        # Always close, even on an exhausted-retry failure â€” an unclosed cursor can leave a
+        # Always close, even on an exhausted-retry failure -- an unclosed cursor can leave a
         # transaction open on the shared connection and block every other reader/writer
         # behind it indefinitely. (The ROLLBACK above already ends the transaction on
         # failure; this close() is the same belt-and-suspenders guard as before.)
@@ -558,7 +726,7 @@ def _refresh_summary_table_impl():
     try:
         set_sync_meta_value("summary_table_built_at", datetime.datetime.now().isoformat(timespec="seconds"))
     except Exception as e:
-        print(f"Could not stamp summary_table_built_at: {e}")
+        logger.warning(f"Could not stamp summary_table_built_at: {e}")
     invalidate_database_stats_cache()
     bump_data_version()
 
@@ -570,6 +738,9 @@ def init_db():
 
     try:
         con.execute("""
+            -- A table built before plan_variant existed: NULL (every plan ordinary) until the
+            -- next rebuild fills it, instead of every query that filters on it failing.
+            ALTER TABLE summary_table ADD COLUMN IF NOT EXISTS plan_variant TEXT;
             CREATE INDEX IF NOT EXISTS idx_summary_scheme_code ON summary_table(scheme_code);
             CREATE INDEX IF NOT EXISTS idx_summary_broad_cat ON summary_table(broad_category);
             CREATE INDEX IF NOT EXISTS idx_summary_cat ON summary_table(category);
@@ -642,7 +813,7 @@ def init_db():
                 refresh_summary_table()
                 con = get_connection()
     except Exception as e:
-        print(f"Cost initialization notice: {e}")
+        logger.warning(f"Cost initialization notice: {e}")
 
     cache_missing = False
     try:
@@ -653,14 +824,14 @@ def init_db():
     if cache_missing:
         refresh_summary_table()
 
-@cached(ttl=600)
+@cached(ttl=MARKET_DATA_TTL_SECONDS)
 def get_amcs() -> List[str]:
     con = get_connection()
     res = con.execute("SELECT DISTINCT fund_house FROM schemes WHERE fund_house IS NOT NULL AND fund_house != '' ORDER BY fund_house;").fetchall()
     con.close()
     return [r[0] for r in res]
 
-@cached(ttl=600)
+@cached(ttl=MARKET_DATA_TTL_SECONDS)
 def get_broad_categories() -> List[str]:
     con = get_connection()
     # Every other panel on this filter counts only active schemes; without this a wound-up
@@ -669,7 +840,7 @@ def get_broad_categories() -> List[str]:
     con.close()
     return [r[0] for r in res]
 
-@cached(ttl=600)
+@cached(ttl=MARKET_DATA_TTL_SECONDS)
 def get_subcategories(broad_category: Optional[str] = None) -> List[str]:
     con = get_connection()
     # Same is_active gap as get_broad_categories -- without it a wound-up category could
@@ -737,12 +908,12 @@ def _filter_values(column: str, head: str) -> List[str]:
     return [head] + values + ([UNSPECIFIED_FILTER] if has_unknown else [])
 
 
-@cached(ttl=600)
+@cached(ttl=MARKET_DATA_TTL_SECONDS)
 def get_options_list() -> List[str]:
     return _filter_values("option_type", "All Options")
 
 
-@cached(ttl=600)
+@cached(ttl=MARKET_DATA_TTL_SECONDS)
 def get_plans_list() -> List[str]:
     return _filter_values("plan_type", "All Plans")
 
@@ -758,9 +929,10 @@ _FEED_BROAD = {1: ("Equity", "Equity Scheme"), 2: ("Debt", "Debt Scheme"), 3: ("
                4: ("Solution Oriented", "Solution Oriented Scheme"), 6: ("Solution Oriented", "Solution Oriented Scheme")}
 
 
-@cached(ttl=600)
+@cached(ttl=MARKET_DATA_TTL_SECONDS)
 def _pulse_universe(plan_type: str = "All Plans", option_type: str = "All Options") -> pd.DataFrame:
-    """Every live scheme with its trailing returns, asset class, SEBI category and IDCW flag."""
+    """Every live scheme with its trailing returns, asset class, SEBI category and IDCW flag.
+    Unclaimed, bonus and legacy plans are not funds of the market it describes."""
     from app.classification import classify, is_idcw, sebi_category
 
     filt, filt_params = plan_option_clauses(plan_type, option_type, alias="s")
@@ -771,7 +943,7 @@ def _pulse_universe(plan_type: str = "All Plans", option_type: str = "All Option
                    s.plan_type, s.option_type, s.expense_ratio, s.dist_from_52w_high_pct,
                    s.change_1d_pct, s.return_7d_pct, s.return_30d_pct, s.return_90d_pct, s.return_1y_pct
             FROM summary_table s
-            WHERE s.is_active{filt}
+            WHERE s.is_active AND s.plan_variant IS NULL{filt}
         """, filt_params or None))
     finally:
         con.close()
@@ -796,7 +968,7 @@ def _returns_pool(uni: pd.DataFrame, option_type: str) -> pd.DataFrame:
     return uni[uni["is_idcw"] == want_idcw]
 
 
-@cached(ttl=600)
+@cached(ttl=MARKET_DATA_TTL_SECONDS)
 def _fund_aum() -> pd.DataFrame:
     """AMFI's per-FUND assets (one row per fund, all plans together) with the fund's asset
     class and SEBI category. Empty until the first fund-performance snapshot is taken."""
@@ -810,7 +982,8 @@ def _fund_aum() -> pd.DataFrame:
             FROM amfi_fund_snapshot f
             LEFT JOIN LATERAL (
                 SELECT st.category, st.broad_category, st.scheme_name FROM summary_table st
-                WHERE st.scheme_code = ANY(f.scheme_codes) LIMIT 1
+                WHERE st.scheme_code = ANY(f.scheme_codes)
+                ORDER BY st.plan_variant NULLS FIRST, st.scheme_code LIMIT 1
             ) s ON TRUE
             WHERE f.aum_cr IS NOT NULL
         """))
@@ -852,7 +1025,7 @@ def _peer_alpha(pool: pd.DataFrame, column: str) -> pd.Series:
     return peer_ranking.peer_alpha(pool, column, pool["plan_type"].fillna(UNSPECIFIED_FILTER))
 
 
-@cached(ttl=600)
+@cached(ttl=MARKET_DATA_TTL_SECONDS)
 def get_market_overview_stats(plan_type: str = "All Plans", option_type: str = "All Options") -> Dict[str, Any]:
     """Market-pulse aggregates.
 
@@ -957,7 +1130,7 @@ def get_market_overview_stats(plan_type: str = "All Plans", option_type: str = "
     }
 
 
-@cached(ttl=600)
+@cached(ttl=MARKET_DATA_TTL_SECONDS)
 def get_category_performance_matrix(broad_category: str = "All", plan_type: str = "All Plans",
                                     option_type: str = "All Options") -> pd.DataFrame:
     """Per-category aggregates for the Overview: one row per (asset class, SEBI category),
@@ -1007,86 +1180,23 @@ def get_category_performance_matrix(broad_category: str = "All", plan_type: str 
     return out.sort_values("Median 30D %", ascending=False, na_position="last").reset_index(drop=True)
 
 
-@cached(ttl=600)
+@cached(ttl=MARKET_DATA_TTL_SECONDS)
 def get_macro_asset_class_trend(start_date: datetime.date, end_date: datetime.date, plan_type: str = "All Plans", option_type: str = "All Options") -> pd.DataFrame:
-    """
-    An indexed base-100 line per asset class (the same classes as the rest of Market Pulse)
-    over the chosen window: the equal-weighted average fund in each class.
-    """
-    start_date, end_date = _normalize_date_range(start_date, end_date)
-    empty = pd.DataFrame(columns=["nav_date", "Asset Class", "Indexed Performance"])
-    if not start_date or not end_date:
-        return empty
-    uni = _pulse_universe(plan_type, option_type)
-    pool = _returns_pool(uni, option_type)
-    # "Other" is the classifier's catch-all, not an asset class anyone can hold a view on.
-    pool = pool[pool["asset_class"] != "Other"] if not pool.empty else pool
-    if pool.empty:
-        return empty
-    codes = [int(c) for c in pool["scheme_code"]]
-    classes = pool["asset_class"].tolist()
+    """An indexed base-100 line per asset class over the window, read from the stored
+    asset-class index (app/db/asset_class_index.py): every fund counts from its first month,
+    equal-weighted at the start of each month and chain-linked.
 
-    # Equal-weighted index of a FIXED basket: each fund is indexed to its own first NAV in
-    # the window, and those ratios are averaged. The obvious-looking alternative -- average
-    # the raw NAVs each day and divide by day one's average -- measures the population, not
-    # performance, and that is what this did. Two reasons it fails:
-    #   * Funds enter and leave daily (2,399 equity funds on day one, 2,438 ninety days
-    #     later). A fund launching at Rs 10 into a pool averaging Rs 90 drags the mean down
-    #     although nothing lost value; a matured Rs 10 FMP dropping out pushes it up.
-    #   * Within one class NAVs span Rs 10 to Rs 3,000, so the mean tracks the biggest
-    #     numbers rather than the typical fund.
-    # Measured over 2026-06-24..2026-09-22 the old form reported Equity at 98.93 (down 1.1%)
-    # while the funds were up 1.3%, and Debt at 102.99 against an actual 0.5%.
-    sql = """
-        WITH matching_schemes AS (
-            SELECT * FROM unnest(%s::bigint[], %s::text[]) AS m(scheme_code, asset_class)
-        ),
-        first_nav AS (
-            SELECT DISTINCT ON (nh.scheme_code)
-                   nh.scheme_code, ms.asset_class, nh.nav AS base_nav, nh.nav_date AS base_date
-            FROM nav_history nh
-            JOIN matching_schemes ms ON nh.scheme_code = ms.scheme_code
-            WHERE nh.nav_date >= %s AND nh.nav_date <= %s AND nh.nav > 0
-            ORDER BY nh.scheme_code, nh.nav_date ASC
-        ),
-        window_start AS (SELECT min(base_date) AS d0 FROM first_nav),
-        basket AS (
-            -- Present when the window opened. A fund launched mid-window would otherwise
-            -- join the average at exactly 100 and flatten everyone else's movement.
-            SELECT f.* FROM first_nav f, window_start w
-            WHERE f.base_date <= w.d0 + INTERVAL '7 days'
-        )
-        SELECT
-            nh.nav_date,
-            b.asset_class as "Asset Class",
-            ROUND((AVG(nh.nav / b.base_nav) * 100.0)::numeric, 2)::double precision as "Indexed Performance",
-            count(*) AS "Funds"
-        FROM nav_history nh
-        JOIN basket b ON b.scheme_code = nh.scheme_code
-        -- nav > 0 here too, not only for the base: a zero NAV inside the window would pull
-        -- its class's average down by a whole fund's worth for that day.
-        WHERE nh.nav_date >= %s AND nh.nav_date <= %s AND nh.nav > 0
-        GROUP BY nh.nav_date, b.asset_class
-        ORDER BY nh.nav_date ASC;
-    """
-    con = get_connection()
-    try:
-        df = _fetchdf(con.execute(sql, [codes, classes, start_date, end_date, start_date, end_date]))
-    except Exception:
-        # Raised, not swallowed: an empty frame here was cached for 10 minutes and drew
-        # "Too few NAV dates" through a database blip, with nothing in any log.
-        logger.exception("Macro trend query failed")
-        raise
-    finally:
-        con.close()
-    if df.empty:
-        return df
-    # A point is an average only of the funds that priced that day. Overseas FoFs publish a
-    # day late, so the latest date carried 26 of ~130 international funds; a weekend carries
-    # only the liquid funds that price every calendar day. Such thin days are dropped rather
-    # than let a quarter of the basket speak for all of it.
-    full = df.groupby("Asset Class")["Funds"].transform("max")
-    return df[df["Funds"] >= 0.6 * full].reset_index(drop=True)
+    It used to index a FIXED basket -- the funds priced when the window opened -- which over
+    a long window described only funds that existed then (All Available, from April 2006, had
+    no Gold & Commodities or International Equity line at all, their first funds coming in
+    2007) and could take 8 s to compute. A class whose first fund came after the window opens
+    now starts at 100 on its first day."""
+    from app.db import asset_class_index
+
+    start_date, end_date = _normalize_date_range(start_date, end_date)
+    if not start_date or not end_date:
+        return pd.DataFrame(columns=["nav_date", "Asset Class", "Indexed Performance", "Funds"])
+    return asset_class_index.trend(start_date, end_date, plan_type=plan_type, option_type=option_type)
 
 def _parse_date(val: Any) -> Optional[datetime.date]:
     if val is None or val == "":
@@ -1144,7 +1254,7 @@ def idcw_exclusion_clause(option_type: Any, alias: str = "s") -> str:
             f" AND {p}scheme_name !~* 'dividend(?!\\s*yield)'")
 
 
-@cached(ttl=600)
+@cached(ttl=MARKET_DATA_TTL_SECONDS)
 def get_kpis(amc="All Fund Houses", broad_cat="All Categories", sub_cat="All Sub-Categories", plan_type="All Plans", option_type="All Options", search_term="", start_date=None, end_date=None, scheme_code=None, max_expense_ratio=None, official_ter_only=False) -> Dict[str, Any]:
     con = get_connection()
     start_date, end_date = _normalize_date_range(start_date, end_date)
@@ -1199,13 +1309,13 @@ def get_kpis(amc="All Fund Houses", broad_cat="All Categories", sub_cat="All Sub
                            END as period_return_pct
                     FROM summary_table s
                     LEFT JOIN LATERAL (
-                        SELECT nav, nav_date FROM nav_history
+                        SELECT nav, nav_date FROM nav_adjusted
                         WHERE scheme_code = s.scheme_code AND nav_date >= %s AND nav_date <= %s
                         ORDER BY nav_date ASC
                         LIMIT 1
                     ) ps ON TRUE
                     LEFT JOIN LATERAL (
-                        SELECT nav, nav_date FROM nav_history
+                        SELECT nav, nav_date FROM nav_adjusted
                         WHERE scheme_code = s.scheme_code AND nav_date >= %s AND nav_date <= %s
                         ORDER BY nav_date DESC
                         LIMIT 1
@@ -1349,8 +1459,11 @@ def get_kpis(amc="All Fund Houses", broad_cat="All Categories", sub_cat="All Sub
         "best_cat": best_cat
     }
 
-def _build_screener_where(amc="All Fund Houses", broad_cat="All Categories", sub_cat="All Sub-Categories", plan_type="All Plans", option_type="All Options", search_term="", min_return_30d=None, scheme_code=None, max_expense_ratio=None, official_ter_only=False) -> Tuple[str, List[Any]]:
-    clauses = []
+def _build_screener_where(amc="All Fund Houses", broad_cat="All Categories", sub_cat="All Sub-Categories", plan_type="All Plans", option_type="All Options", search_term="", min_return_30d=None, scheme_code=None, max_expense_ratio=None, official_ter_only=False, ordinary_only=True) -> Tuple[str, List[Any]]:
+    """`ordinary_only` leaves out unclaimed, bonus and legacy plans (app/plan_variant.py):
+    every caller but the full fund list ranks, averages or counts funds, and an unclaimed
+    plan parked at 1000 entered all of it as a fund returning 0%."""
+    clauses = ["s.plan_variant IS NULL"] if ordinary_only else []
     params = []
 
     if scheme_code is not None:
@@ -1409,7 +1522,11 @@ def _build_screener_where(amc="All Fund Houses", broad_cat="All Categories", sub
         params.append(min_return_30d)
 
     if max_expense_ratio is not None and max_expense_ratio > 0:
-        clauses.append("COALESCE(s.ter_base_expense_ratio, s.expense_ratio) <= %s")
+        # The total TER -- what the column shows and sorts by, and what the fund charges -- with
+        # the base ratio only where no total is known (the column then shows "x% base"). It
+        # read the base ratio first: on 2026-11-23 "Max TER 1.0%" listed 306 of its 554 Direct
+        # equity funds at a total TER above 1.0%, up to 2.36%.
+        clauses.append("COALESCE(s.expense_ratio, s.ter_base_expense_ratio) <= %s")
         params.append(max_expense_ratio)
 
     if official_ter_only:
@@ -1418,7 +1535,7 @@ def _build_screener_where(amc="All Fund Houses", broad_cat="All Categories", sub
     where_sql = ("WHERE " + " AND ".join(clauses)) if clauses else ""
     return where_sql, params
 
-@cached(ttl=600)
+@cached(ttl=MARKET_DATA_TTL_SECONDS)
 def get_screener_dataframe(
     amc="All Fund Houses",
     broad_cat="All Categories",
@@ -1508,13 +1625,13 @@ def get_screener_dataframe(
                     s.isin
                 FROM summary_table s
                 LEFT JOIN LATERAL (
-                    SELECT nav, nav_date FROM nav_history
+                    SELECT nav, nav_date FROM nav_adjusted
                     WHERE scheme_code = s.scheme_code AND nav_date >= %s AND nav_date <= %s
                     ORDER BY nav_date ASC
                     LIMIT 1
                 ) ps ON TRUE
                 LEFT JOIN LATERAL (
-                    SELECT nav, nav_date FROM nav_history
+                    SELECT nav, nav_date FROM nav_adjusted
                     WHERE scheme_code = s.scheme_code AND nav_date >= %s AND nav_date <= %s
                     ORDER BY nav_date DESC
                     LIMIT 1
@@ -1607,7 +1724,7 @@ def format_scheme_display_name(name: str, plan: str = "", option: str = "", code
         return f"{name} [{code_str}]"
     return name
 
-@cached(ttl=600)
+@cached(ttl=MARKET_DATA_TTL_SECONDS)
 def get_schemes_for_dropdown(
     amc="All Fund Houses",
     broad_cat="All Categories",
@@ -1662,12 +1779,26 @@ def get_schemes_for_dropdown(
         for r in rows
     ]
 
-@cached(ttl=600)
-def get_nav_history_dataframe(scheme_codes: List[int], start_date=None, end_date=None) -> pd.DataFrame:
+def get_nav_history_dataframe(scheme_codes: Iterable[int], start_date=None, end_date=None) -> pd.DataFrame:
+    """NAV history of `scheme_codes`, long format. The frame is cached and shared between
+    callers, so take a copy (or .assign) before changing it.
+
+    Every caller passes a list, which cannot be a cache key: the cache saw an unhashable
+    argument and called the loader directly, so this was never cached and concurrent
+    requests for one portfolio each ran the same query. The codes go to the loader as a
+    sorted tuple, which also makes [1, 2] and [2, 1] one entry."""
+    codes = tuple(sorted({int(c) for c in scheme_codes}))
+    return _nav_history_frame(codes, start_date=start_date, end_date=end_date)
+
+
+# 16 entries, like ranked_market: a long window of 15 funds is ~7 MB here (three per-row name
+# columns), and the default 256 could hold gigabytes for the 24 h TTL. An evicted entry is
+# simply read again, as every call was before this cache started working.
+@cached(ttl=MARKET_DATA_TTL_SECONDS, maxsize=16)
+def _nav_history_frame(scheme_codes: Tuple[int, ...], start_date=None, end_date=None) -> pd.DataFrame:
     if not scheme_codes:
         return pd.DataFrame()
     start_date, end_date = _normalize_date_range(start_date, end_date)
-    con = get_connection()
     placeholders = ", ".join(["%s"] * len(scheme_codes))
     params: List[Any] = list(scheme_codes)
 
@@ -1689,14 +1820,17 @@ def get_nav_history_dataframe(scheme_codes: List[int], start_date=None, end_date
             s.option_type,
             n.nav_date,
             n.nav
-        FROM nav_history n
+        FROM nav_adjusted n
         JOIN schemes s ON n.scheme_code = s.scheme_code
         WHERE n.scheme_code IN ({placeholders})
         {date_sql}
         ORDER BY n.nav_date ASC;
     """
-    df = _fetchdf(con.execute(sql, params))
-    con.close()
+    con = get_connection()
+    try:
+        df = _fetchdf(con.execute(sql, params))
+    finally:
+        con.close()
     if not df.empty:
         df["base_scheme_name"] = df["raw_scheme_name"]
         df["scheme_name"] = df.apply(
@@ -1705,127 +1839,21 @@ def get_nav_history_dataframe(scheme_codes: List[int], start_date=None, end_date
         )
     return df
 
-@cached(ttl=600)
-def get_gainers_losers(
-    period_col="return_30d_pct",
-    top_n=5,
-    broad_cat="All Categories",
-    sub_cat="All Sub-Categories",
-    plan_type="All Plans",
-    start_date=None,
-    end_date=None
-) -> Tuple[pd.DataFrame, pd.DataFrame]:
-    con = get_connection()
-    start_date, end_date = _normalize_date_range(start_date, end_date)
-    where_sql, params = _build_screener_where("All Fund Houses", broad_cat, sub_cat, plan_type, "All Options", "")
-
-    if start_date and end_date:
-        _configure_parallel_planner(con)
-        extra_cond = "AND s.latest_date >= %s" if where_sql else "WHERE s.latest_date >= %s"
-        where_sql_active = f"{where_sql} {extra_cond}"
-        sql_gainers = f"""
-            WITH calc AS (
-                SELECT s.scheme_code, s.scheme_name, s.plan_type, s.option_type, s.fund_house, s.category,
-                       CASE
-                           WHEN ps.nav IS NULL OR ps.nav <= 0 THEN NULL
-                           ELSE ROUND((((COALESCE(pe.nav, s.latest_nav) - ps.nav) / NULLIF(ps.nav, 0) * 100.0))::numeric, 4)::double precision
-                       END as return_pct
-                FROM summary_table s
-                LEFT JOIN LATERAL (
-                    SELECT nav, nav_date FROM nav_history
-                    WHERE scheme_code = s.scheme_code AND nav_date >= %s AND nav_date <= %s
-                    ORDER BY nav_date ASC
-                    LIMIT 1
-                ) ps ON TRUE
-                LEFT JOIN LATERAL (
-                    SELECT nav, nav_date FROM nav_history
-                    WHERE scheme_code = s.scheme_code AND nav_date >= %s AND nav_date <= %s
-                    ORDER BY nav_date DESC
-                    LIMIT 1
-                ) pe ON TRUE
-                {where_sql_active}
-            )
-            SELECT scheme_code, scheme_name, plan_type, option_type, fund_house, category, return_pct
-            FROM calc
-            WHERE return_pct IS NOT NULL
-            ORDER BY return_pct DESC
-            LIMIT {top_n};
-        """
-        sql_losers = f"""
-            WITH calc AS (
-                SELECT s.scheme_code, s.scheme_name, s.plan_type, s.option_type, s.fund_house, s.category,
-                       CASE
-                           WHEN ps.nav IS NULL OR ps.nav <= 0 THEN NULL
-                           ELSE ROUND((((COALESCE(pe.nav, s.latest_nav) - ps.nav) / NULLIF(ps.nav, 0) * 100.0))::numeric, 4)::double precision
-                       END as return_pct
-                FROM summary_table s
-                LEFT JOIN LATERAL (
-                    SELECT nav, nav_date FROM nav_history
-                    WHERE scheme_code = s.scheme_code AND nav_date >= %s AND nav_date <= %s
-                    ORDER BY nav_date ASC
-                    LIMIT 1
-                ) ps ON TRUE
-                LEFT JOIN LATERAL (
-                    SELECT nav, nav_date FROM nav_history
-                    WHERE scheme_code = s.scheme_code AND nav_date >= %s AND nav_date <= %s
-                    ORDER BY nav_date DESC
-                    LIMIT 1
-                ) pe ON TRUE
-                {where_sql_active}
-            )
-            SELECT scheme_code, scheme_name, plan_type, option_type, fund_house, category, return_pct
-            FROM calc
-            WHERE return_pct IS NOT NULL
-            ORDER BY return_pct ASC
-            LIMIT {top_n};
-        """
-        all_p = [start_date, end_date, start_date, end_date] + params + [start_date]
-        df_gainers = _fetchdf(con.execute(sql_gainers, all_p))
-        df_losers = _fetchdf(con.execute(sql_losers, all_p))
-    else:
-        valid_cols = [
-            "change_1d_pct", "return_7d_pct", "return_30d_pct", "return_90d_pct",
-            "return_1y_pct", "return_3y_pct", "return_5y_pct", "return_10y_pct"
-        ]
-        if period_col not in valid_cols:
-            period_col = "return_30d_pct"
-        filter_cond = f"{where_sql} {'AND' if where_sql else 'WHERE'} s.{period_col} IS NOT NULL"
-
-        sql_gainers = f"""
-            SELECT s.scheme_code, s.scheme_name, s.plan_type, s.option_type, s.fund_house, s.category, s.{period_col} as return_pct
-            FROM summary_table s
-            {filter_cond}
-            ORDER BY s.{period_col} DESC
-            LIMIT {top_n};
-        """
-        df_gainers = _fetchdf(con.execute(sql_gainers, params))
-
-        sql_losers = f"""
-            SELECT s.scheme_code, s.scheme_name, s.plan_type, s.option_type, s.fund_house, s.category, s.{period_col} as return_pct
-            FROM summary_table s
-            {filter_cond}
-            ORDER BY s.{period_col} ASC
-            LIMIT {top_n};
-        """
-        df_losers = _fetchdf(con.execute(sql_losers, params))
-
-    con.close()
-    if not df_gainers.empty:
-        df_gainers["scheme_name"] = df_gainers.apply(
-            lambda r: format_scheme_display_name(r["scheme_name"], r.get("plan_type"), r.get("option_type"), r["scheme_code"]),
-            axis=1
-        )
-    if not df_losers.empty:
-        df_losers["scheme_name"] = df_losers.apply(
-            lambda r: format_scheme_display_name(r["scheme_name"], r.get("plan_type"), r.get("option_type"), r["scheme_code"]),
-            axis=1
-        )
-    return df_gainers, df_losers
 
 #: A fund must be priced within this many calendar days of the window's first and last NAV
 #: date to be ranked. Long enough for a weekend plus a market holiday (Diwali, Holi), short
 #: enough that a fund launched a week into a 30-day window does not compete on 23 days.
 LEADERS_EDGE_DAYS = 5
+#: The longest a ranked fund may go without a NAV inside the window. Weekends and holidays
+#: account for up to ~10 days, and AMFI's history skips a week or two here and there (11-31
+#: days: 7 of 8.5k funds over a year); a return across those is still measured. Past a month
+#: the fund was not being priced, and its "return" over the window is not one.
+LEADERS_MAX_GAP_DAYS = 31
+#: A window that opens on a day with no NAV starts from the last NAV before it -- but only
+#: across an ordinary closure (a long weekend, Diwali); a bigger gap means the fund was not
+#: publishing, and its period starts at its first NAV inside the window. The Overview and
+#: Compare (compare.ANCHOR_MAX_GAP_DAYS) use this one value, so they agree on every window.
+WINDOW_ANCHOR_MAX_GAP_DAYS = 10
 #: See app.peer_ranking.MIN_PEERS; kept under this name for callers that read it from here.
 MIN_PEERS_FOR_ALPHA = peer_ranking.MIN_PEERS
 
@@ -1851,12 +1879,32 @@ def _vol_start_for(vol_lookback: str, start_date: datetime.date, end_date: datet
     return max(start_date, end_date - datetime.timedelta(days=365))  # default "1Y"
 
 
-@cached(ttl=600)
+def _full_window_mask(start_nav_date: pd.Series, end_nav_date: pd.Series) -> pd.Series:
+    """Which schemes are priced across the whole window, and so may be ranked: a fund priced
+    from its launch a week in, or one that stopped publishing before the end, would otherwise
+    compete on a shorter period. The window's edges are the earliest start and latest end
+    over every scheme in it."""
+    starts, ends = pd.to_datetime(start_nav_date), pd.to_datetime(end_nav_date)
+    edge = pd.Timedelta(days=LEADERS_EDGE_DAYS)
+    return (starts <= starts.min() + edge) & (ends >= ends.max() - edge)
+
+
+@cached(ttl=MARKET_DATA_TTL_SECONDS)
 def _leaders_universe(start_date: datetime.date, end_date: datetime.date, vol_lookback: str) -> pd.DataFrame:
-    """Every scheme alive in the window, with its window return, volatility, drawdown and the
-    flags that decide whether it may be RANKED. Unfiltered on purpose: peer medians are a
+    """Every scheme alive in the window, with its window return and the flags that decide
+    whether it may be RANKED; for the rankable ones (full_window), also volatility, drawdown,
+    win rate and the closing stretch's return. Unfiltered on purpose: peer medians are a
     property of the market, not of whatever the page is filtered to, so they are computed
-    over this and the page's filters are applied afterwards (get_advanced_leaders_dataframe)."""
+    over this and the page's filters are applied afterwards (get_advanced_leaders_dataframe).
+
+    Two passes, because only funds priced across the whole window are ever ranked:
+      1. each scheme's first and last NAV in the window -- index lookups, never the NAV rows
+         in between -- which settle its return and whether it is full-window;
+      2. the per-day statistics, over the full-window schemes only.
+    One pass ran the daily window functions over every scheme. On "All Available" (2006 to
+    date) that pushed 35M NAV rows of 34.5k schemes through a sort spilling to disk, past the
+    60 s statement timeout, while about 1.6k schemes could be ranked at all. A partial-window
+    scheme's statistics columns are NaN: nothing reads them, it is only counted as excluded."""
     from app.classification import classify, is_idcw, sebi_category
 
     vol_start = _vol_start_for(vol_lookback, start_date, end_date)
@@ -1864,45 +1912,53 @@ def _leaders_universe(start_date: datetime.date, end_date: datetime.date, vol_lo
     con = get_connection()
     try:
         _configure_parallel_planner(con)
+        # Pass 1. A window that opens on a day with no NAV (a weekend, a holiday) starts from
+        # the last NAV before it, within an ordinary closure -- AMFI's rule, and Compare's
+        # (compare.ANCHOR_MAX_GAP_DAYS) -- else from the fund's first NAV inside the window.
+        # An anchored fund's period starts on the window's own first day.
         df = _fetchdf(con.execute("""
-            WITH universe AS MATERIALIZED (
-                SELECT s.scheme_code FROM summary_table s WHERE s.latest_date >= %(start)s
-            ),
-            navs AS (
-                SELECT nh.scheme_code, nh.nav_date, nh.nav,
-                       LAG(nh.nav) OVER w AS prev_nav,
-                       MAX(nh.nav) OVER (w ROWS UNBOUNDED PRECEDING) AS run_max
-                FROM nav_history nh JOIN universe u ON u.scheme_code = nh.scheme_code
-                WHERE nh.nav_date >= %(start)s AND nh.nav_date <= %(end)s AND nh.nav > 0
-                WINDOW w AS (PARTITION BY nh.scheme_code ORDER BY nh.nav_date)
-            ),
-            per AS (
-                SELECT scheme_code,
-                       min(nav_date) AS start_nav_date,
-                       max(nav_date) AS end_nav_date,
-                       (array_agg(nav ORDER BY nav_date ASC))[1] AS start_nav,
-                       (array_agg(nav ORDER BY nav_date DESC))[1] AS end_nav,
-                       (array_agg(nav ORDER BY nav_date ASC) FILTER (WHERE nav_date >= %(recent)s))[1] AS recent_nav,
-                       min(nav / run_max - 1.0) AS max_dd,
-                       stddev_samp(nav / prev_nav - 1.0) FILTER (WHERE nav_date >= %(vol_start)s AND prev_nav > 0) AS sd,
-                       count(*) FILTER (WHERE nav_date >= %(vol_start)s AND prev_nav > 0) AS n_ret,
-                       count(*) FILTER (WHERE nav_date >= %(vol_start)s AND prev_nav > 0 AND nav > prev_nav) AS up_days,
-                       min(nav_date) FILTER (WHERE nav_date >= %(vol_start)s AND prev_nav > 0) AS vol_first,
-                       max(nav_date) FILTER (WHERE nav_date >= %(vol_start)s AND prev_nav > 0) AS vol_last
-                FROM navs
-                GROUP BY scheme_code
-            )
             SELECT s.scheme_code, s.scheme_name, s.fund_house, s.category, s.broad_category,
                    s.plan_type, s.option_type, s.expense_ratio, s.latest_nav,
                    s.dist_from_52w_high_pct, s.high_52w, s.low_52w,
-                   p.start_nav_date, p.end_nav_date, p.start_nav, p.end_nav, p.recent_nav, p.max_dd,
-                   p.sd, p.n_ret, p.up_days, p.vol_first, p.vol_last
-            FROM per p JOIN summary_table s ON s.scheme_code = p.scheme_code
-        """, {"start": start_date, "end": end_date, "vol_start": vol_start, "recent": recent_start}))
+                   GREATEST(a.nav_date, %(start)s::date) AS start_nav_date, z.nav_date AS end_nav_date,
+                   a.nav AS start_nav, z.nav AS end_nav
+            FROM summary_table s
+            -- The anchor branch is read first; LIMIT 1 skips the second when it finds one.
+            CROSS JOIN LATERAL (
+                (SELECT nav_date, nav FROM nav_adjusted
+                 WHERE scheme_code = s.scheme_code AND nav > 0
+                   AND nav_date <= %(start)s AND nav_date >= %(start)s::date - %(anchor_gap)s
+                 ORDER BY nav_date DESC LIMIT 1)
+                UNION ALL
+                (SELECT nav_date, nav FROM nav_adjusted
+                 WHERE scheme_code = s.scheme_code AND nav > 0
+                   AND nav_date > %(start)s AND nav_date <= %(end)s
+                 ORDER BY nav_date ASC LIMIT 1)
+                LIMIT 1
+            ) a
+            CROSS JOIN LATERAL (
+                SELECT nav_date, nav FROM nav_adjusted
+                WHERE scheme_code = s.scheme_code AND nav > 0
+                  AND nav_date <= %(end)s AND nav_date >= %(start)s::date - %(anchor_gap)s
+                ORDER BY nav_date DESC LIMIT 1
+            ) z
+            -- Not unclaimed, bonus or legacy plans (app/plan_variant.py): not peers.
+            WHERE s.latest_date >= %(start)s AND s.plan_variant IS NULL
+        """, {"start": start_date, "end": end_date, "anchor_gap": WINDOW_ANCHOR_MAX_GAP_DAYS}))
+        if df.empty:
+            return df
+        df["full_window"] = _full_window_mask(df["start_nav_date"], df["end_nav_date"])
+        stats = _window_statistics(con, [int(c) for c in df.loc[df["full_window"], "scheme_code"]],
+                                   start_date, end_date, vol_start, recent_start)
     finally:
         con.close()
-    if df.empty:
-        return df
+    df = df.merge(stats, on="scheme_code", how="left")
+    # Priced across the window means priced THROUGH it too: a fund with no NAV for months
+    # has no measurable return over them. UTI Ultra Short Term Fund published nothing from
+    # April 2006 to September 2009 and came back 128x higher (a Rs 10 -> 1000 face-value
+    # change and three years of growth, which the missing NAVs can no longer tell apart):
+    # ranked, it topped "Top fund vs its peers" over All Available at +39,765%.
+    df["full_window"] = df["full_window"] & (df["max_gap_days"] <= LEADERS_MAX_GAP_DAYS)
 
     df["period_return_pct"] = ((df["end_nav"] / df["start_nav"] - 1.0) * 100.0).round(4)
     # The window's closing stretch (see recent_days_for): what category rotation compares
@@ -1926,15 +1982,69 @@ def _leaders_universe(start_date: datetime.date, end_date: datetime.date, vol_lo
     df["asset_class"] = [classify(c, b, n) for c, b, n in zip(df["category"], df["broad_category"], names)]
     df["peer_category"] = [sebi_category(c) for c in df["category"]]
     df["is_idcw"] = [is_idcw(o, n) for o, n in zip(options, names)]
-
-    # Ranked only over the whole window: a fund priced from its launch a week in, or one that
-    # stopped publishing before the end, would otherwise compete on a shorter period.
-    first_common = pd.to_datetime(df["start_nav_date"]).min()
-    last_common = pd.to_datetime(df["end_nav_date"]).max()
-    edge = pd.Timedelta(days=LEADERS_EDGE_DAYS)
-    df["full_window"] = ((pd.to_datetime(df["start_nav_date"]) <= first_common + edge)
-                         & (pd.to_datetime(df["end_nav_date"]) >= last_common - edge))
     return df.drop(columns=["end_nav", "recent_nav", "max_dd", "sd", "up_days", "vol_first", "vol_last"])
+
+
+_WINDOW_STAT_COLUMNS = ["scheme_code", "recent_nav", "max_dd", "sd", "n_ret", "up_days", "vol_first", "vol_last",
+                        "max_gap_days"]
+
+
+def _window_statistics(con: Any, codes: List[int], start_date: datetime.date, end_date: datetime.date,
+                       vol_start: datetime.date, recent_start: datetime.date) -> pd.DataFrame:
+    """Pass 2 of _leaders_universe: per scheme, from its daily NAVs over the window, the NAV
+    the closing stretch starts from, the deepest drawdown, and the daily-return statistics
+    over the volatility lookback (sample standard deviation, count, up days, first and last
+    day). Starts from the same NAV as pass 1, anchor included, so the first day's move counts."""
+    if not codes:
+        return pd.DataFrame(columns=_WINDOW_STAT_COLUMNS)
+    return _fetchdf(con.execute("""
+            WITH universe AS MATERIALIZED (
+                SELECT unnest(%(codes)s::bigint[]) AS scheme_code
+            ),
+            -- A window that opens on a day with no NAV (a weekend, a holiday) starts from the
+            -- last NAV before it, within an ordinary closure -- AMFI's rule, and Compare's
+            -- (compare.ANCHOR_MAX_GAP_DAYS). It used to start from the first NAV inside the
+            -- window, which drops that first trading day's move: a month opening on Saturday
+            -- 24 Oct 2026 had a median Direct-Growth return of 6.95 here and 8.07 by the rule (pct).
+            anchor AS (
+                SELECT u.scheme_code, a.nav_date, a.nav
+                FROM universe u
+                CROSS JOIN LATERAL (
+                    SELECT nav_date, nav FROM nav_adjusted
+                    WHERE scheme_code = u.scheme_code AND nav_date < %(start)s
+                      AND nav_date >= %(start)s::date - %(anchor_gap)s AND nav > 0
+                    ORDER BY nav_date DESC LIMIT 1
+                ) a
+                WHERE NOT EXISTS (SELECT 1 FROM nav_adjusted s0 WHERE s0.scheme_code = u.scheme_code
+                                  AND s0.nav_date = %(start)s AND s0.nav > 0)
+            ),
+            navs AS (
+                SELECT x.scheme_code, x.nav_date, x.nav,
+                       LAG(x.nav) OVER w AS prev_nav,
+                       LAG(x.nav_date) OVER w AS prev_date,
+                       MAX(x.nav) OVER (w ROWS UNBOUNDED PRECEDING) AS run_max
+                FROM (
+                    SELECT nh.scheme_code, nh.nav_date, nh.nav
+                    FROM nav_adjusted nh JOIN universe u ON u.scheme_code = nh.scheme_code
+                    WHERE nh.nav_date >= %(start)s AND nh.nav_date <= %(end)s AND nh.nav > 0
+                    UNION ALL
+                    SELECT scheme_code, nav_date, nav FROM anchor
+                ) x
+                WINDOW w AS (PARTITION BY x.scheme_code ORDER BY x.nav_date)
+            )
+            SELECT scheme_code,
+                   (array_agg(nav ORDER BY nav_date ASC) FILTER (WHERE nav_date >= %(recent)s))[1] AS recent_nav,
+                   min(nav / run_max - 1.0) AS max_dd,
+                   stddev_samp(nav / prev_nav - 1.0) FILTER (WHERE nav_date >= %(vol_start)s AND prev_nav > 0) AS sd,
+                   count(*) FILTER (WHERE nav_date >= %(vol_start)s AND prev_nav > 0) AS n_ret,
+                   count(*) FILTER (WHERE nav_date >= %(vol_start)s AND prev_nav > 0 AND nav > prev_nav) AS up_days,
+                   min(nav_date) FILTER (WHERE nav_date >= %(vol_start)s AND prev_nav > 0) AS vol_first,
+                   max(nav_date) FILTER (WHERE nav_date >= %(vol_start)s AND prev_nav > 0) AS vol_last,
+                   max(nav_date - prev_date) AS max_gap_days
+            FROM navs
+            GROUP BY scheme_code
+        """, {"codes": codes, "start": start_date, "end": end_date, "vol_start": vol_start,
+              "recent": recent_start, "anchor_gap": WINDOW_ANCHOR_MAX_GAP_DAYS}))
 
 
 def _plan_key(plan: Any) -> str:
@@ -2021,7 +2131,7 @@ def get_advanced_leaders_dataframe(
 get_leaders_laggards = get_advanced_leaders_dataframe
 
 
-@cached(ttl=600)
+@cached(ttl=MARKET_DATA_TTL_SECONDS)
 def get_official_returns_by_scheme() -> pd.DataFrame:
     """Per scheme: its fund's SEBI benchmark and AMFI's own 1Y/3Y returns for the scheme's
     plan and for that benchmark, from amfi_fund_snapshot. Only for Growth-type schemes --
@@ -2094,7 +2204,7 @@ def _one_row_per_fund(df: pd.DataFrame) -> pd.DataFrame:
     return direct_first.drop_duplicates("_k").drop(columns=["_k", "_d"])
 
 
-@cached(ttl=600)
+@cached(ttl=MARKET_DATA_TTL_SECONDS)
 def get_category_rotation(start_date=None, end_date=None, plan_type: str = "All Plans", option_type: str = "All Options",
                           broad_cat: str = "All Categories") -> Dict[str, Any]:
     """Which categories are gaining or losing leadership, relative-rotation style.
@@ -2104,14 +2214,18 @@ def get_category_rotation(start_date=None, end_date=None, plan_type: str = "All 
       * momentum  = the same over the window's closing stretch (its last third, see
                     recent_days_for) -- is the category ahead of the market lately?
     Leading (strong, still ahead lately), Weakening (strong, but behind lately), Lagging,
-    Improving (weak over the window, ahead lately). Plus the category's median return in each
-    week (month, for windows over four months) -- the rotation itself, period by period.
+    Improving (weak over the window, ahead lately). Plus, period by period (months, quarters or
+    years by the window's length), how far each category ran ahead of or behind its own asset
+    class: from the stored category index (asset_class_index.category_leadership), built as the
+    class lines are -- every fund counted from its first month, closures and gaps handled, AMFI's
+    errors left out -- in place of a median over whichever funds priced each week, which
+    mostly showed the market's move rather than who led it.
 
     One row per fund (Direct plan kept) so a fund's two plans are not counted as two funds.
     The market medians are always the whole market's; `broad_cat` only narrows which
     categories are listed."""
     start_date, end_date = _normalize_date_range(start_date, end_date)
-    empty: Dict[str, Any] = {"categories": [], "periods": [], "market_period_median": [], "unit": None,
+    empty: Dict[str, Any] = {"categories": [], "periods": [], "partial_last": False, "unit": None,
                              "recent_days": None, "market_median": None, "market_recent_median": None}
     if not start_date or not end_date:
         return empty
@@ -2128,35 +2242,11 @@ def get_category_rotation(start_date=None, end_date=None, plan_type: str = "All 
     if df.empty:
         return {**empty, "market_median": market_med, "market_recent_median": market_recent}
 
-    # --- Period-by-period returns ---------------------------------------------------------
-    span = (end_date - start_date).days
-    unit = "month" if span > 120 else "week"
-    codes = [int(c) for c in df["scheme_code"]]
-    con = get_connection()
-    try:
-        closes = _fetchdf(con.execute("""
-            SELECT scheme_code, date_trunc(%s, nav_date)::date AS bucket,
-                   (array_agg(nav ORDER BY nav_date DESC))[1] AS close
-            FROM nav_history
-            WHERE scheme_code = ANY(%s) AND nav_date >= %s AND nav_date <= %s AND nav > 0
-            GROUP BY 1, 2
-        """, (unit, codes, start_date, end_date)))
-    finally:
-        con.close()
-    periods: List[datetime.date] = []
-    per_bucket = pd.DataFrame(columns=["scheme_code", "bucket", "ret"])
-    if not closes.empty:
-        closes = closes.sort_values(["scheme_code", "bucket"])
-        start_nav = df.set_index("scheme_code")["start_nav"]
-        prev = closes.groupby("scheme_code")["close"].shift(1)
-        # The first period runs from the window's opening NAV, not from nothing.
-        prev = prev.fillna(closes["scheme_code"].map(start_nav))
-        closes["ret"] = (closes["close"] / prev - 1.0) * 100.0
-        per_bucket = closes[["scheme_code", "bucket", "ret"]]
-        periods = sorted(per_bucket["bucket"].unique())
-    tagged = per_bucket.merge(df[["scheme_code", "asset_class", "peer_category"]], on="scheme_code")
-    heat = tagged.groupby(["asset_class", "peer_category", "bucket"])["ret"].median() if not tagged.empty else pd.Series(dtype=float)
-    market_by_period = per_bucket.groupby("bucket")["ret"].median() if not per_bucket.empty else pd.Series(dtype=float)
+    # --- Period by period: ahead of or behind its own asset class --------------------------
+    from app.db import asset_class_index
+
+    lead = asset_class_index.category_leadership(start_date, end_date, plan_type=plan_type, option_type=option_type)
+    n_periods = len(lead["periods"])
 
     aum = _fund_aum()
     aum_by = aum.groupby(["asset_class", "peer_category"])["aum_cr"].sum() if not aum.empty else pd.Series(dtype=float)
@@ -2187,26 +2277,26 @@ def get_category_rotation(start_date=None, end_date=None, plan_type: str = "All 
             "median_vol": r4(part["annualized_vol_pct"].median()),
             "median_drawdown": r4(part["max_drawdown_pct"].median()),
             "avg_ter": r4(ter.mean()) if len(ter) else None,
-            "heat": [r4(heat.get((cls, cat, p))) for p in periods],
+            "heat": lead["categories"].get(f"{cls}|{cat}", [None] * n_periods),
         })
     rows.sort(key=lambda r: -(r["median_return"] or 0))
     return {
         "categories": rows,
-        "periods": [p.isoformat() for p in periods],
-        "market_period_median": [r4(market_by_period.get(p)) for p in periods],
-        "unit": unit,
+        "periods": lead["periods"],
+        "partial_last": lead["partial_last"],
+        "unit": lead["unit"],
         "recent_days": recent_days_for(start_date, end_date),
         "market_median": r4(market_med),
         "market_recent_median": r4(market_recent),
     }
 
-@cached(ttl=600)
+@cached(ttl=MARKET_DATA_TTL_SECONDS)
 def get_scheme_profile(scheme_code: int) -> Tuple[Optional[Dict[str, Any]], pd.DataFrame]:
     con = get_connection()
     summary = _fetchdf(con.execute("SELECT * FROM summary_table WHERE scheme_code = %s", [scheme_code]))
     if summary.empty:
         summary = _fetchdf(con.execute("SELECT * FROM schemes WHERE scheme_code = %s", [scheme_code]))
-    history = _fetchdf(con.execute("SELECT nav_date, nav FROM nav_history WHERE scheme_code = %s ORDER BY nav_date DESC", [scheme_code]))
+    history = _fetchdf(con.execute("SELECT nav_date, nav FROM nav_adjusted WHERE scheme_code = %s ORDER BY nav_date DESC", [scheme_code]))
     con.close()
 
     profile = summary.to_dict(orient="records")[0] if not summary.empty else None
@@ -2220,21 +2310,34 @@ def get_scheme_profile(scheme_code: int) -> Tuple[Optional[Dict[str, Any]], pd.D
     return profile, history
 
 
+# Every figure below is a function of the stored data alone (none reads the clock), so the
+# cache is kept until the data version moves -- each sync, backfill and Dagster write moves it
+# (connection.bump_data_version, and the API's watcher for another process's writes). It used
+# to expire every 2 minutes instead: the date picker on every page polls /api/meta/status each
+# minute, so an open tab re-counted all of nav_history (37.7M rows, ~1 s, the whole 1.9 GB
+# read from disk and pushed through Postgres's cache) every 2 minutes with nothing changed.
+# Measured 2026-11-23: about 217 tables' worth of nav_history rows read by full scans in the
+# two days since Postgres last started. The long TTL is only a backstop for a change made
+# outside the app (psql by hand), which moves no version.
 _STATS_CACHE = None
 _STATS_CACHE_TIME = 0.0
-_STATS_CACHE_TTL = 120.0  # 2 minutes TTL
+_STATS_CACHE_VERSION: Optional[int] = None
+_STATS_CACHE_TTL = 6 * 3600.0
 
 def invalidate_database_stats_cache():
     """Flushes cached database telemetry stats."""
-    global _STATS_CACHE, _STATS_CACHE_TIME
+    global _STATS_CACHE, _STATS_CACHE_TIME, _STATS_CACHE_VERSION
     _STATS_CACHE = None
     _STATS_CACHE_TIME = 0.0
+    _STATS_CACHE_VERSION = None
 
 def get_database_stats(force_refresh: bool = False) -> Dict[str, Any]:
-    global _STATS_CACHE, _STATS_CACHE_TIME
+    global _STATS_CACHE, _STATS_CACHE_TIME, _STATS_CACHE_VERSION
     import time
     now = time.time()
-    if not force_refresh and _STATS_CACHE is not None and (now - _STATS_CACHE_TIME) < _STATS_CACHE_TTL:
+    version = get_data_version()
+    if (not force_refresh and _STATS_CACHE is not None and _STATS_CACHE_VERSION == version
+            and (now - _STATS_CACHE_TIME) < _STATS_CACHE_TTL):
         return dict(_STATS_CACHE)
 
     con = get_connection()
@@ -2245,6 +2348,8 @@ def get_database_stats(force_refresh: bool = False) -> Dict[str, Any]:
         cat_count = con.execute("SELECT count(DISTINCT category) FROM schemes WHERE category IS NOT NULL;").fetchone()[0]
         min_date = con.execute("SELECT min(nav_date) FROM nav_history;").fetchone()[0]
         max_date = con.execute("SELECT max(nav_date) FROM nav_history;").fetchone()[0]
+        from app.db.freshness import market_date as _market_date
+        market_date = _market_date(con, max_date)
         try:
             ter_count = con.execute("SELECT count(*) FROM ter_history;").fetchone()[0]
         except Exception:
@@ -2273,6 +2378,8 @@ def get_database_stats(force_refresh: bool = False) -> Dict[str, Any]:
         "ter_official_schemes": ter_official_schemes,
         "min_date": min_date,
         "max_date": max_date,
+        # The day the pages should end at; see db/freshness.py.
+        "market_date": market_date,
         "file_size_mb": file_size_mb,
         # Kept under the same key the UI and /api/meta/status already read, but it
         # is now a DSN, not a path -- with the password stripped, since this value
@@ -2281,9 +2388,10 @@ def get_database_stats(force_refresh: bool = False) -> Dict[str, Any]:
     }
     _STATS_CACHE = res
     _STATS_CACHE_TIME = now
+    _STATS_CACHE_VERSION = version
     return dict(res)
 
-@cached(ttl=600)
+@cached(ttl=MARKET_DATA_TTL_SECONDS)
 def get_cost_data_coverage() -> Dict[str, Any]:
     """Breaks down how many schemes have an 'official' (dated, source-linked) vs.
     'legacy_unverified' (leftover unverified name-match rows still stored on
@@ -2314,7 +2422,7 @@ def get_cost_data_coverage() -> Dict[str, Any]:
 
 
 def get_scheme_identity_map() -> pd.DataFrame:
-    """Raw (scheme_code, scheme_name, plan_type) for every scheme â€” used only for
+    """Raw (scheme_code, scheme_name, plan_type) for every scheme -- used only for
     server-side name-matching against external sources (see amfi_sync.sync_official_ter),
     never for UI display, so it deliberately reads the base table rather than the cached,
     @cached-wrapped summary_table view."""
@@ -2324,9 +2432,9 @@ def get_scheme_identity_map() -> pd.DataFrame:
     return df
 
 
-@cached(ttl=600)
+@cached(ttl=MARKET_DATA_TTL_SECONDS)
 def get_scheme_ter_history(scheme_code: int) -> pd.DataFrame:
-    """Full dated Regulation 66 TER disclosure history for one scheme, oldest first â€”
+    """Full dated Regulation 66 TER disclosure history for one scheme, oldest first --
     only populated once amfi_sync.sync_official_ter has matched that scheme at least once.
 
     One row per change, not per day: `ter_date` is when these figures took effect and
@@ -2348,18 +2456,148 @@ def get_scheme_ter_history(scheme_code: int) -> pd.DataFrame:
     return df
 
 
-def upsert_ter_history(records: pd.DataFrame, authoritative: bool = False) -> int:
-    """Serialized via WRITE_LOCK â€” see refresh_summary_table()."""
-    with WRITE_LOCK:
-        return _upsert_ter_history_impl(records, authoritative=authoritative)
-
-
 #: Columns whose combined value defines "the TER changed".
 _TER_VALUE_COLS = ("base_expense_ratio_pct", "brokerage_cost_pct", "transaction_cost_pct",
                    "statutory_levies_pct", "total_ter_pct")
+_TER_ROW_COLS = ("scheme_code", "ter_date", "valid_to") + _TER_VALUE_COLS + ("source_url",)
+
+# --- The TER write guard ----------------------------------------------------------------
+#
+# A TER write is measured before it changes anything: how many stored days it would
+# change, and how many it would delete. An authoritative write deletes every stored day
+# the batch does not repeat, so a batch that arrived short -- a truncated download, a
+# misread file, a scheme whose rows came back under another name -- would erase good
+# history. AMFI does not withdraw disclosures, so a sound batch repeats (almost) every
+# stored day; one that does not is not trusted to delete. Restatements are rare too, so a
+# batch that would rewrite a large share of what is stored is far likelier to be misread
+# (a shifted column, a wrong date basis) than right, and is refused outright.
+
+#: An authoritative write that would delete more than this share of the stored days it
+#: spans, or more than TER_GUARD_MAX_UNREPEATED_PER_SCHEME days of any one scheme, is
+#: carried out as a merge instead: it adds and corrects, and deletes nothing.
+TER_GUARD_MAX_UNREPEATED_FRACTION = 0.005
+TER_GUARD_MAX_UNREPEATED_PER_SCHEME = 2
+#: A write that would change the figures of more than this share of the stored days it
+#: spans is refused: nothing is written, and the sync reports the failure. The floor keeps
+#: a small window (one scheme, a test) from tripping on a handful of genuine corrections.
+TER_GUARD_MAX_CHANGED_FRACTION = 0.05
+TER_GUARD_CHANGED_FLOOR = 100
+#: How many recent writes keep their journal (and so can still be undone). The write log
+#: itself is kept for good; anything older is put right by fetching the month again.
+TER_JOURNAL_KEEP_WRITES = 30
 
 
-def _upsert_ter_history_impl(records: pd.DataFrame, authoritative: bool = False) -> int:
+class TerWriteRefused(RuntimeError):
+    """A TER write the guard would not carry out. Nothing was written; `report` holds what
+    the guard measured, and the attempt is recorded in ter_write_log."""
+
+    def __init__(self, report: Dict[str, Any]):
+        super().__init__(report.get("reason") or "TER write refused")
+        self.report = report
+
+
+def write_ter_history(records: pd.DataFrame, authoritative: bool = False, label: Optional[str] = None,
+                      enforce_limits: bool = True) -> Dict[str, Any]:
+    """Merges a batch of daily TER disclosures into ter_history under the write guard, and
+    journals what it changed. Returns the guard's report (see _write_ter_history_impl).
+    Raises TerWriteRefused when the guard refuses the batch. Serialized via WRITE_LOCK."""
+    with WRITE_LOCK:
+        return _write_ter_history_impl(records, authoritative=authoritative, label=label,
+                                       enforce_limits=enforce_limits)
+
+
+def upsert_ter_history(records: pd.DataFrame, authoritative: bool = False,
+                       enforce_limits: bool = True) -> int:
+    """write_ter_history, answering only the number of rows written."""
+    return write_ter_history(records, authoritative=authoritative,
+                             enforce_limits=enforce_limits)["rows_written"]
+
+
+def _measure_ter_write(con: Any) -> Dict[str, int]:
+    """What the batch in stg_ter_history would do to the stored days in its window. Every
+    figure is in scheme-days; stored runs are expanded to days, clipped to the window."""
+    value_cols = ", ".join(_TER_VALUE_COLS)
+    con.execute(f"""
+        CREATE TEMP TABLE stg_ter_incoming AS
+        SELECT DISTINCT ON (scheme_code, ter_date) scheme_code, ter_date AS obs_date, {value_cols}
+        FROM stg_ter_history ORDER BY scheme_code, ter_date;
+    """)
+    con.execute(f"""
+        CREATE TEMP TABLE stg_ter_stored AS
+        SELECT h.scheme_code, gs::date AS obs_date, {', '.join('h.' + c for c in _TER_VALUE_COLS)}
+        FROM ter_history h
+        JOIN stg_ter_window w USING (scheme_code)
+        CROSS JOIN LATERAL generate_series(GREATEST(h.ter_date, w.lo),
+                                           LEAST(COALESCE(h.valid_to, h.ter_date), w.hi),
+                                           interval '1 day') gs
+        WHERE h.ter_date <= w.hi AND COALESCE(h.valid_to, h.ter_date) >= w.lo;
+    """)
+    incoming_vals = ", ".join(f"i.{c}" for c in _TER_VALUE_COLS)
+    stored_vals = ", ".join(f"s.{c}" for c in _TER_VALUE_COLS)
+    row = con.execute(f"""
+        SELECT
+            (SELECT count(*) FROM stg_ter_window),
+            (SELECT count(*) FROM stg_ter_incoming),
+            (SELECT count(*) FROM stg_ter_stored),
+            (SELECT count(*) FROM stg_ter_incoming i
+              WHERE NOT EXISTS (SELECT 1 FROM stg_ter_stored s
+                                WHERE s.scheme_code = i.scheme_code AND s.obs_date = i.obs_date)),
+            (SELECT count(*) FROM stg_ter_incoming i
+               JOIN stg_ter_stored s USING (scheme_code, obs_date)
+              WHERE ({incoming_vals}) IS DISTINCT FROM ({stored_vals})),
+            (SELECT count(*) FROM stg_ter_stored s
+              WHERE NOT EXISTS (SELECT 1 FROM stg_ter_incoming i
+                                WHERE i.scheme_code = s.scheme_code AND i.obs_date = s.obs_date)),
+            (SELECT COALESCE(max(n), 0) FROM (
+                SELECT count(*) AS n FROM stg_ter_stored s
+                 WHERE NOT EXISTS (SELECT 1 FROM stg_ter_incoming i
+                                   WHERE i.scheme_code = s.scheme_code AND i.obs_date = s.obs_date)
+                 GROUP BY s.scheme_code) per_scheme);
+    """).fetchone()
+    keys = ("schemes", "incoming_days", "stored_days", "added_days", "changed_days",
+            "unrepeated_days", "max_removed_per_scheme")
+    return {k: int(v or 0) for k, v in zip(keys, row)}
+
+
+def _ter_guard_decision(m: Dict[str, int], authoritative: bool, enforce_limits: bool) -> Tuple[str, Optional[str]]:
+    """('authoritative' | 'merge' | 'refused', reason) for a measured batch."""
+    requested = "authoritative" if authoritative else "merge"
+    if not enforce_limits:
+        return requested, None
+    changed_limit = max(TER_GUARD_CHANGED_FLOOR, TER_GUARD_MAX_CHANGED_FRACTION * m["stored_days"])
+    if m["changed_days"] > changed_limit:
+        return "refused", (
+            f"refused: it would change the figures of {m['changed_days']:,} of {m['stored_days']:,} stored "
+            f"scheme-days (limit {int(changed_limit):,}). A rewrite that large is far likelier to be a "
+            f"misread download than a genuine restatement, so nothing was written.")
+    if authoritative and m["unrepeated_days"]:
+        removed_limit = TER_GUARD_MAX_UNREPEATED_FRACTION * m["stored_days"]
+        if (m["unrepeated_days"] > removed_limit
+                or m["max_removed_per_scheme"] > TER_GUARD_MAX_UNREPEATED_PER_SCHEME):
+            return "merge", (
+                f"merged instead of replaced: the batch does not repeat {m['unrepeated_days']:,} stored "
+                f"scheme-days (up to {m['max_removed_per_scheme']} for one scheme), more than a complete "
+                f"download would leave out, so none were deleted.")
+    return requested, None
+
+
+def _record_refused_ter_write(report: Dict[str, Any], label: Optional[str]) -> None:
+    con = get_connection()
+    try:
+        con.execute("""
+            INSERT INTO ter_write_log (label, requested_mode, applied_mode, schemes, incoming_days,
+                stored_days, added_days, changed_days, unrepeated_days, removed_days,
+                max_removed_per_scheme, rows_written, reason, journal_kept)
+            VALUES (%s, %s, 'refused', %s, %s, %s, %s, %s, %s, 0, %s, 0, %s, false)
+        """, (label, report["requested_mode"], report["schemes"], report["incoming_days"],
+              report["stored_days"], report["added_days"], report["changed_days"],
+              report["unrepeated_days"], report["max_removed_per_scheme"], report["reason"]))
+    finally:
+        con.close()
+
+
+def _write_ter_history_impl(records: pd.DataFrame, authoritative: bool = False, label: Optional[str] = None,
+                            enforce_limits: bool = True) -> Dict[str, Any]:
     """Merges a batch of daily AMFI disclosures into the change-point table.
 
     `records` arrives dense -- one row per scheme per calendar day, exactly as the portal
@@ -2379,10 +2617,21 @@ def _upsert_ter_history_impl(records: pd.DataFrame, authoritative: bool = False)
     only when AMFI returned every page, because the merge is otherwise what protects days a
     dropped page failed to re-deliver. It is what makes a deliberate re-fetch able to *undo*
     bad data: a merge can add days and correct figures, but it can never remove a day that
-    should not be there, since the stored value simply survives as an observation."""
+    should not be there, since the stored value simply survives as an observation.
+
+    Before anything changes, the batch is measured against what is stored (see the guard
+    above): an authoritative batch that would delete too much is merged instead, and one
+    that would rewrite too much is refused (TerWriteRefused, nothing written). A write
+    that goes ahead is logged in ter_write_log and journaled -- every row it deleted and
+    every row it inserted -- in the same transaction, so undo_last_ter_write() can put the
+    table back exactly. Returns the report: write_id, requested_mode, applied_mode, the
+    guard's counts, removed_days, rows_written and reason."""
+    requested = "authoritative" if authoritative else "merge"
     if records.empty:
-        return 0
+        return {"write_id": None, "requested_mode": requested, "applied_mode": "none",
+                "rows_written": 0, "removed_days": 0, "reason": None}
     value_cols = ", ".join(_TER_VALUE_COLS)
+    row_cols = ", ".join(_TER_ROW_COLS)
     con = get_connection()
     try:
         con.begin()
@@ -2398,6 +2647,30 @@ def _upsert_ter_history_impl(records: pd.DataFrame, authoritative: bool = False)
             SELECT scheme_code, min(ter_date) AS lo, max(ter_date) AS hi
             FROM stg_ter_history GROUP BY scheme_code;
         """)
+        measured = _measure_ter_write(con)
+        applied, reason = _ter_guard_decision(measured, authoritative, enforce_limits)
+        report: Dict[str, Any] = {"write_id": None, "requested_mode": requested, "applied_mode": applied,
+                                  **measured, "removed_days": 0, "rows_written": 0, "reason": reason}
+        if applied == "refused":
+            con.rollback()
+            logger.warning(f"TER write refused ({label or 'unlabelled'}): {reason}")
+            _record_refused_ter_write(report, label)
+            raise TerWriteRefused(report)
+        authoritative = applied == "authoritative"
+        if reason:
+            logger.warning(f"TER write ({label or 'unlabelled'}): {reason}")
+        report["removed_days"] = measured["unrepeated_days"] if authoritative else 0
+        write_id = con.execute("""
+            INSERT INTO ter_write_log (label, requested_mode, applied_mode, schemes, incoming_days,
+                stored_days, added_days, changed_days, unrepeated_days, removed_days,
+                max_removed_per_scheme, reason)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            RETURNING write_id
+        """, (label, requested, applied, measured["schemes"], measured["incoming_days"],
+              measured["stored_days"], measured["added_days"], measured["changed_days"],
+              measured["unrepeated_days"], report["removed_days"],
+              measured["max_removed_per_scheme"], reason)).fetchone()[0]
+        report["write_id"] = int(write_id)
         # Expanded back to one row per day, which is what makes the merge exact: a stored
         # run is an assertion about every day it spans, and re-deriving runs from the days
         # (rather than from the two endpoints) is what lets an incoming day split a run it
@@ -2453,6 +2726,16 @@ def _upsert_ter_history_impl(records: pd.DataFrame, authoritative: bool = False)
             FROM grouped
             GROUP BY scheme_code, run_id;
         """)
+        # The journal: every row this write deletes, then every row it puts in their place.
+        # Together they are exactly the difference the write makes to ter_history.
+        con.execute(f"""
+            INSERT INTO ter_history_journal (write_id, kind, {row_cols})
+            SELECT %s, 'removed', {', '.join('h.' + c for c in _TER_ROW_COLS)}
+            FROM ter_history h
+            JOIN stg_ter_window w USING (scheme_code)
+            WHERE h.ter_date <= w.hi + 1
+              AND COALESCE(h.valid_to, h.ter_date) >= w.lo - 1;
+        """, (write_id,))
         con.execute("""
             DELETE FROM ter_history h
             USING stg_ter_window w
@@ -2470,11 +2753,20 @@ def _upsert_ter_history_impl(records: pd.DataFrame, authoritative: bool = False)
             FROM stg_ter_runs
             RETURNING 1;
         """).fetchall()
-        con.execute("DROP TABLE IF EXISTS stg_ter_history")
-        con.execute("DROP TABLE IF EXISTS stg_ter_window")
-        con.execute("DROP TABLE IF EXISTS stg_ter_days")
-        con.execute("DROP TABLE IF EXISTS stg_ter_runs")
+        con.execute(f"""
+            INSERT INTO ter_history_journal (write_id, kind, {row_cols})
+            SELECT %s, 'inserted', {row_cols} FROM stg_ter_runs;
+        """, (write_id,))
+        report["rows_written"] = len(written)
+        con.execute("UPDATE ter_write_log SET rows_written = %s WHERE write_id = %s",
+                    (len(written), write_id))
+        _prune_ter_journals(con)
+        for table in ("stg_ter_history", "stg_ter_window", "stg_ter_incoming", "stg_ter_stored",
+                      "stg_ter_days", "stg_ter_runs"):
+            con.execute(f"DROP TABLE IF EXISTS {table}")
         con.commit()
+    except TerWriteRefused:
+        raise
     except Exception:
         try:
             con.rollback()
@@ -2485,16 +2777,244 @@ def _upsert_ter_history_impl(records: pd.DataFrame, authoritative: bool = False)
         con.close()
     bump_data_version()
     invalidate_database_stats_cache()
-    return len(written)
+    return report
 
 
-def apply_latest_official_ter(records: pd.DataFrame) -> Dict[str, Any]:
-    """Serialized via WRITE_LOCK — see refresh_summary_table()."""
+def _prune_ter_journals(con: Any) -> None:
+    """Keeps the journals of the TER_JOURNAL_KEEP_WRITES most recent writes; older writes
+    stay in the log, marked as no longer undoable."""
+    con.execute("""
+        UPDATE ter_write_log SET journal_kept = false
+        WHERE journal_kept AND write_id < (
+            SELECT COALESCE(min(write_id), 0) FROM (
+                SELECT write_id FROM ter_write_log WHERE applied_mode <> 'refused'
+                ORDER BY write_id DESC LIMIT %s) recent);
+    """, (TER_JOURNAL_KEEP_WRITES,))
+    con.execute("""
+        DELETE FROM ter_history_journal j USING ter_write_log l
+        WHERE j.write_id = l.write_id AND NOT l.journal_kept;
+    """)
+    con.execute("""
+        DELETE FROM ter_current_journal j USING ter_write_log l
+        WHERE j.write_id = l.write_id AND NOT l.journal_kept;
+    """)
+
+
+#: remove_ter_days refuses more than this many scheme-days in one call: a deliberate repair is
+#: a few hundred, and a list in the tens of thousands is a mistake in how it was drawn up.
+TER_REMOVE_MAX_DAYS = 5000
+
+
+def remove_ter_days(days: List[Tuple[int, datetime.date]], label: str, reason: str) -> Dict[str, Any]:
+    """Deletes exactly these scheme-days from ter_history -- a deliberate repair of days that
+    should not be stored (AMFI does not publish them), which no sync can do while TER writes
+    only merge. The runs around them are rebuilt the way every write rebuilds them, the change
+    is logged and journaled like a sync's, and undo_last_ter_write() puts it back.
+    Serialized via WRITE_LOCK."""
+    if not days:
+        return {"write_id": None, "removed_days": 0, "rows_written": 0}
+    if len(days) > TER_REMOVE_MAX_DAYS:
+        raise ValueError(f"refusing to remove {len(days):,} scheme-days in one call (limit {TER_REMOVE_MAX_DAYS:,})")
     with WRITE_LOCK:
-        return _apply_latest_official_ter_impl(records)
+        result = _remove_ter_days_impl(days, label, reason)
+    bump_data_version()
+    invalidate_database_stats_cache()
+    return result
 
 
-def _apply_latest_official_ter_impl(records: pd.DataFrame) -> Dict[str, Any]:
+def _remove_ter_days_impl(days: List[Tuple[int, datetime.date]], label: str, reason: str) -> Dict[str, Any]:
+    value_cols = ", ".join(_TER_VALUE_COLS)
+    row_cols = ", ".join(_TER_ROW_COLS)
+    con = get_connection()
+    try:
+        con.begin()
+        con.execute("CREATE TEMP TABLE stg_ter_drop (scheme_code BIGINT, obs_date DATE) ON COMMIT DROP")
+        con.executemany("INSERT INTO stg_ter_drop VALUES (%s, %s)", [(int(c), d) for c, d in days])
+        # Every run holding one of the days, whole: the days around the removed ones are
+        # re-emitted from it, and a run that abuts it may coalesce differently afterwards.
+        con.execute("""
+            CREATE TEMP TABLE stg_ter_affected ON COMMIT DROP AS
+            SELECT DISTINCT h.scheme_code, h.ter_date
+            FROM ter_history h JOIN stg_ter_drop x ON x.scheme_code = h.scheme_code
+             AND x.obs_date BETWEEN h.ter_date AND COALESCE(h.valid_to, h.ter_date)
+        """)
+        present = con.execute("""
+            SELECT count(DISTINCT (x.scheme_code, x.obs_date)) FROM stg_ter_drop x JOIN ter_history h
+              ON h.scheme_code = x.scheme_code AND x.obs_date BETWEEN h.ter_date AND COALESCE(h.valid_to, h.ter_date)
+        """).fetchone()[0]
+        con.execute(f"""
+            CREATE TEMP TABLE stg_ter_keep ON COMMIT DROP AS
+            SELECT h.scheme_code, gs::date AS obs_date, {', '.join('h.' + c for c in _TER_VALUE_COLS)}, h.source_url
+            FROM ter_history h JOIN stg_ter_affected a USING (scheme_code, ter_date)
+            CROSS JOIN LATERAL generate_series(h.ter_date, COALESCE(h.valid_to, h.ter_date), interval '1 day') gs
+            WHERE NOT EXISTS (SELECT 1 FROM stg_ter_drop x WHERE x.scheme_code = h.scheme_code AND x.obs_date = gs::date)
+        """)
+        con.execute(f"""
+            CREATE TEMP TABLE stg_ter_newruns ON COMMIT DROP AS
+            WITH marked AS (
+                SELECT *, CASE WHEN ({value_cols}) IS DISTINCT FROM
+                                    LAG(({value_cols})) OVER (PARTITION BY scheme_code ORDER BY obs_date)
+                                 OR LAG(obs_date) OVER (PARTITION BY scheme_code ORDER BY obs_date) IS DISTINCT FROM obs_date - 1
+                               THEN 1 ELSE 0 END AS starts_run
+                FROM stg_ter_keep
+            ), grouped AS (
+                SELECT *, SUM(starts_run) OVER (PARTITION BY scheme_code ORDER BY obs_date ROWS UNBOUNDED PRECEDING) AS run_id
+                FROM marked
+            )
+            SELECT scheme_code, min(obs_date) AS ter_date, max(obs_date) AS valid_to,
+                   min(base_expense_ratio_pct) AS base_expense_ratio_pct, min(brokerage_cost_pct) AS brokerage_cost_pct,
+                   min(transaction_cost_pct) AS transaction_cost_pct, min(statutory_levies_pct) AS statutory_levies_pct,
+                   min(total_ter_pct) AS total_ter_pct, min(source_url) AS source_url
+            FROM grouped GROUP BY scheme_code, run_id
+        """)
+        schemes = con.execute("SELECT count(DISTINCT scheme_code) FROM stg_ter_affected").fetchone()[0]
+        write_id = con.execute("""
+            INSERT INTO ter_write_log (label, requested_mode, applied_mode, schemes, incoming_days, stored_days,
+                added_days, changed_days, unrepeated_days, removed_days, max_removed_per_scheme, reason)
+            VALUES (%s, 'remove', 'remove', %s, 0, %s, 0, 0, %s, %s,
+                    (SELECT COALESCE(max(n), 0) FROM (SELECT count(*) n FROM stg_ter_drop GROUP BY scheme_code) t), %s)
+            RETURNING write_id
+        """, (label, schemes, present, present, present, reason)).fetchone()[0]
+        con.execute(f"""
+            INSERT INTO ter_history_journal (write_id, kind, {row_cols})
+            SELECT %s, 'removed', {', '.join('h.' + c for c in _TER_ROW_COLS)}
+            FROM ter_history h JOIN stg_ter_affected a USING (scheme_code, ter_date)
+        """, (write_id,))
+        con.execute("DELETE FROM ter_history h USING stg_ter_affected a "
+                    "WHERE h.scheme_code = a.scheme_code AND h.ter_date = a.ter_date")
+        written = con.execute(f"INSERT INTO ter_history ({row_cols}) SELECT {row_cols} FROM stg_ter_newruns RETURNING 1").fetchall()
+        con.execute(f"INSERT INTO ter_history_journal (write_id, kind, {row_cols}) "
+                    f"SELECT %s, 'inserted', {row_cols} FROM stg_ter_newruns", (write_id,))
+        con.execute("UPDATE ter_write_log SET rows_written = %s WHERE write_id = %s", (len(written), write_id))
+        _prune_ter_journals(con)
+        con.commit()
+    except Exception:
+        try:
+            con.rollback()
+        except Exception:
+            pass
+        raise
+    finally:
+        con.close()
+    logger.warning(f"TER write {write_id} ({label}): removed {present:,} scheme-day(s) across {schemes} scheme(s): {reason}")
+    return {"write_id": int(write_id), "removed_days": int(present), "schemes": int(schemes), "rows_written": len(written)}
+
+
+def list_ter_writes(limit: int = 20) -> List[Dict[str, Any]]:
+    """The most recent TER writes, newest first, as the write log recorded them."""
+    con = get_connection()
+    try:
+        cur = con.execute("SELECT * FROM ter_write_log ORDER BY write_id DESC LIMIT %s", (limit,))
+        names = [d[0] for d in cur.description]
+        return [dict(zip(names, r)) for r in cur.fetchall()]
+    finally:
+        con.close()
+
+
+def undo_last_ter_write() -> Dict[str, Any]:
+    """Puts ter_history, and the current TER fields of schemes, back as they were before the
+    most recent TER write that has not been undone. Serialized via WRITE_LOCK.
+
+    Last-in, first-out only: undoing an older write while a newer one stands would restore
+    rows the newer write has since replaced. Before restoring, every row the write inserted
+    is checked to still be there unchanged; if one is not, nothing is restored."""
+    with WRITE_LOCK:
+        result = _undo_last_ter_write_impl()
+    if result.get("undone"):
+        bump_data_version()
+        invalidate_database_stats_cache()
+        if result.get("schemes_restored"):
+            refresh_summary_table()
+    return result
+
+
+def _undo_last_ter_write_impl() -> Dict[str, Any]:
+    row_cols = ", ".join(_TER_ROW_COLS)
+    con = get_connection()
+    try:
+        con.begin()
+        last = con.execute("""
+            SELECT write_id, journal_kept, label FROM ter_write_log
+            WHERE undone_at IS NULL AND applied_mode NOT IN ('refused')
+            ORDER BY write_id DESC LIMIT 1 FOR UPDATE
+        """).fetchone()
+        if last is None:
+            con.rollback()
+            return {"undone": None, "reason": "There is no TER write to undo."}
+        write_id, journal_kept, label = int(last[0]), bool(last[1]), last[2]
+        if not journal_kept:
+            con.rollback()
+            return {"undone": None, "write_id": write_id,
+                    "reason": f"TER write {write_id} ({label}) is older than the journal keeps; "
+                              f"fetch the affected months again (TER history in Dagster) instead."}
+        value_match = "h.scheme_code = j.scheme_code AND h.ter_date = j.ter_date AND " + " AND ".join(
+            f"h.{c} IS NOT DISTINCT FROM j.{c}" for c in _TER_ROW_COLS[2:])
+        drifted = con.execute(f"""
+            SELECT count(*) FROM ter_history_journal j
+            WHERE j.write_id = %s AND j.kind = 'inserted'
+              AND NOT EXISTS (SELECT 1 FROM ter_history h WHERE {value_match})
+        """, (write_id,)).fetchone()[0]
+        if drifted:
+            con.rollback()
+            return {"undone": None, "write_id": write_id,
+                    "reason": f"{drifted} row(s) TER write {write_id} inserted have changed since, so it "
+                              f"cannot be undone exactly. Nothing was changed."}
+        deleted = con.execute("""
+            DELETE FROM ter_history h USING ter_history_journal j
+            WHERE j.write_id = %s AND j.kind = 'inserted'
+              AND h.scheme_code = j.scheme_code AND h.ter_date = j.ter_date
+            RETURNING 1
+        """, (write_id,)).fetchall()
+        restored = con.execute(f"""
+            INSERT INTO ter_history ({row_cols})
+            SELECT {row_cols} FROM ter_history_journal WHERE write_id = %s AND kind = 'removed'
+            RETURNING 1
+        """, (write_id,)).fetchall()
+        schemes = con.execute("""
+            UPDATE schemes s
+            SET expense_ratio = j.expense_ratio,
+                ter_base_expense_ratio = j.ter_base_expense_ratio,
+                ter_brokerage_cost_pct = j.ter_brokerage_cost_pct,
+                ter_transaction_cost_pct = j.ter_transaction_cost_pct,
+                ter_statutory_levies_pct = j.ter_statutory_levies_pct,
+                ter_status = j.ter_status,
+                ter_source = j.ter_source,
+                ter_source_url = j.ter_source_url,
+                ter_as_of_date = j.ter_as_of_date
+            FROM ter_current_journal j
+            WHERE j.write_id = %s AND s.scheme_code = j.scheme_code
+            RETURNING 1
+        """, (write_id,)).fetchall()
+        con.execute("UPDATE ter_write_log SET undone_at = now() WHERE write_id = %s", (write_id,))
+        con.commit()
+    except Exception:
+        try:
+            con.rollback()
+        except Exception:
+            pass
+        raise
+    finally:
+        con.close()
+    logger.warning(f"Undid TER write {write_id} ({label}): removed {len(deleted)} row(s), restored "
+                   f"{len(restored)}, restored current TER of {len(schemes)} scheme(s).")
+    return {"undone": write_id, "label": label, "rows_removed": len(deleted),
+            "rows_restored": len(restored), "schemes_restored": len(schemes)}
+
+
+def apply_latest_official_ter(records: pd.DataFrame, write_id: Optional[int] = None) -> Dict[str, Any]:
+    """Serialized via WRITE_LOCK — see refresh_summary_table(). Clears the caches after:
+    the TER history write before it already did, so a result computed in between would
+    keep the old expense ratios until the next write.
+
+    `write_id`, the TER history write these figures came from, journals each scheme's
+    current-TER fields before they are replaced, so undo_last_ter_write() restores them too."""
+    with WRITE_LOCK:
+        result = _apply_latest_official_ter_impl(records, write_id)
+    bump_data_version()
+    return result
+
+
+def _apply_latest_official_ter_impl(records: pd.DataFrame, write_id: Optional[int] = None) -> Dict[str, Any]:
     """Promotes each matched scheme's latest dated AMFI TER-portal row to the schemes
     table's cached 'current' cost fields, including the BER/Brokerage/Transaction/Statutory
     breakdown this source provides. Never moves ter_as_of_date backwards: if a scheme
@@ -2512,6 +3032,19 @@ def _apply_latest_official_ter_impl(records: pd.DataFrame) -> Dict[str, Any]:
         # projected into the UPDATE's SET list, never joined on.
         _write_staging_table(con, "stg_latest_ter", staging,
                              like_table="schemes", key_columns=["scheme_code"])
+        if write_id is not None:
+            # Same rows, same condition as the UPDATE below: exactly what it is about to replace.
+            con.execute("""
+                INSERT INTO ter_current_journal (write_id, scheme_code, expense_ratio,
+                    ter_base_expense_ratio, ter_brokerage_cost_pct, ter_transaction_cost_pct,
+                    ter_statutory_levies_pct, ter_status, ter_source, ter_source_url, ter_as_of_date)
+                SELECT %s, s.scheme_code, s.expense_ratio, s.ter_base_expense_ratio,
+                       s.ter_brokerage_cost_pct, s.ter_transaction_cost_pct,
+                       s.ter_statutory_levies_pct, s.ter_status, s.ter_source, s.ter_source_url,
+                       s.ter_as_of_date
+                FROM schemes s JOIN stg_latest_ter c ON c.scheme_code = s.scheme_code
+                WHERE s.ter_as_of_date IS NULL OR s.ter_as_of_date <= c.ter_date::date
+            """, (write_id,))
         updated = con.execute("""
             UPDATE schemes
             SET expense_ratio = c.total_ter_pct::double precision,
@@ -2596,13 +3129,60 @@ def get_scheme_profile_only(scheme_code: int) -> Optional[Dict[str, Any]]:
         con.close()
 
 
-def get_data_quality() -> Dict[str, Any]:
+def _known_market_holidays() -> set:
+    """Weekday market or settlement holidays from the NSE calendar already held in memory
+    (the top bar's holiday tile fetches it); empty when none is held. Never fetches: a
+    database diagnostic must not wait on NSE. NSE lists the current year only, so a window
+    reaching into last year still counts last year's holidays as business days."""
+    try:
+        from app import nse_holiday_client
+        held = nse_holiday_client._good
+        days = (held[1].get("days") if held else None) or []
+    except Exception:
+        return set()
+    out = set()
+    for d in days:
+        if not d.get("weekend") and (d.get("trading_closed") or d.get("settlement_closed")):
+            try:
+                out.add(datetime.date.fromisoformat(str(d["date"])))
+            except (KeyError, ValueError):
+                continue
+    return out
+
+
+def factor_proxy_freshness() -> Dict[str, Any]:
+    """The newest NAV of the market and momentum factor proxies: two indexed lookups. What
+    /api/health reports, without get_data_quality()'s counts over all of nav_history."""
     from app.factor_model import DEFAULT_FACTOR_PROXIES, get_factor_proxies
 
+    proxies = get_factor_proxies()
+    con = get_connection()
+    try:
+        market_last = con.execute(
+            "SELECT max(nav_date) FROM nav_history WHERE scheme_code = %s",
+            (proxies.get("factor_proxy_market", DEFAULT_FACTOR_PROXIES["factor_proxy_market"]),),
+        ).fetchone()[0]
+        mom_last = con.execute(
+            "SELECT max(nav_date) FROM nav_history WHERE scheme_code = %s",
+            (proxies.get("factor_proxy_momentum", DEFAULT_FACTOR_PROXIES["factor_proxy_momentum"]),),
+        ).fetchone()[0]
+    finally:
+        con.close()
+    return {
+        "factor_market_last_nav": str(market_last) if market_last else None,
+        "factor_momentum_last_nav": str(mom_last) if mom_last else None,
+        "factor_proxy_codes": proxies,
+    }
+
+
+def get_data_quality() -> Dict[str, Any]:
+    proxy_freshness = factor_proxy_freshness()
     con = get_connection()
     try:
         schemes_count = con.execute("SELECT count(*) FROM schemes").fetchone()[0]
-        nav_count = con.execute("SELECT count(*) FROM nav_history").fetchone()[0]
+        # The same exact count, from get_database_stats()'s cache: counting all of nav_history
+        # here cost a full read of the table each time the Data Management page loaded.
+        nav_count = get_database_stats()["nav_count"]
         ter_official = con.execute("SELECT count(*) FROM schemes WHERE ter_status = 'official'").fetchone()[0]
         ter_unknown = con.execute(
             "SELECT count(*) FROM schemes WHERE ter_status IS NULL OR ter_status = 'unknown'"
@@ -2629,24 +3209,21 @@ def get_data_quality() -> Dict[str, Any]:
                    count(*) AS total
             FROM schemes GROUP BY 1 ORDER BY total DESC
         """).fetchall()
-        proxies = get_factor_proxies()
-        market_last = con.execute(
-            "SELECT max(nav_date) FROM nav_history WHERE scheme_code = %s",
-            (proxies.get("factor_proxy_market", DEFAULT_FACTOR_PROXIES["factor_proxy_market"]),),
-        ).fetchone()[0]
-        mom_last = con.execute(
-            "SELECT max(nav_date) FROM nav_history WHERE scheme_code = %s",
-            (proxies.get("factor_proxy_momentum", DEFAULT_FACTOR_PROXIES["factor_proxy_momentum"]),),
-        ).fetchone()[0]
         max_date = con.execute("SELECT max(nav_date) FROM nav_history").fetchone()[0]
         nav_max_date_lag_days = None
         nav_gap_rate = None
         window_end = datetime.date.today()
         window_start = window_end - datetime.timedelta(days=90)
-        expected_weekdays = sum(1 for i in range(91) if (window_start + datetime.timedelta(days=i)).weekday() < 5)
+        # Business days only, on both sides: holidays used to count as expected-but-missing
+        # days, and the weekend and holiday NAVs liquid funds publish counted as sessions,
+        # hiding real gaps behind them.
+        holidays = _known_market_holidays()
+        business_days = [d for d in (window_start + datetime.timedelta(days=i) for i in range(91))
+                         if d.weekday() < 5 and d not in holidays]
+        expected_weekdays = len(business_days)
         actual_sessions = con.execute(
-            "SELECT count(DISTINCT nav_date) FROM nav_history WHERE nav_date >= %s AND nav_date <= %s",
-            (window_start, window_end),
+            "SELECT count(DISTINCT nav_date) FROM nav_history WHERE nav_date = ANY(%s)",
+            (business_days,),
         ).fetchone()[0]
         nav_gap_rate = None
         if expected_weekdays:
@@ -2685,10 +3262,10 @@ def get_data_quality() -> Dict[str, Any]:
         "ter_official_coverage_ratio": round(ter_official / schemes_count, 4) if schemes_count else 0.0,
         "nav_gap_rate": nav_gap_rate,
         "nav_max_date_lag_days": nav_max_date_lag_days,
-        "factor_market_last_nav": str(market_last) if market_last else None,
-        "factor_momentum_last_nav": str(mom_last) if mom_last else None,
+        "factor_market_last_nav": proxy_freshness["factor_market_last_nav"],
+        "factor_momentum_last_nav": proxy_freshness["factor_momentum_last_nav"],
         "summary_table_built_at": summary_built,
         "ter_official_by_amc": _cov_rows(by_amc, "fund_house"),
         "ter_official_by_broad_category": _cov_rows(by_cat, "broad_category"),
-        "factor_proxy_codes": proxies,
+        "factor_proxy_codes": proxy_freshness["factor_proxy_codes"],
     }

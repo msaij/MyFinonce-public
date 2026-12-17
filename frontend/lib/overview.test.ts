@@ -36,9 +36,11 @@ describe("Chart helpers", () => {
     expect(robustRange([])).toBeNull();
   });
 
-  it("labels weeks by their start day and months by name", () => {
+  it("labels weeks by their start day, months by name, quarters and years", () => {
     expect(periodLabel("2026-06-29", "week")).toBe("29 Jun");
     expect(periodLabel("2026-07-01", "month")).toBe("Jul 2026");
+    expect(periodLabel("2026-07-01", "quarter")).toBe("Q3 2026");
+    expect(periodLabel("2026-01-01", "year")).toBe("2026");
   });
 });
 

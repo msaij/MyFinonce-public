@@ -6,21 +6,12 @@ import pandas as pd
 import pytest
 from fastapi.testclient import TestClient
 
-from app.amfi_client import AMFI_AMC_CATALOG
 from app.core.config import product_flags, settings
 from app.db import connection
 from app.db import queries as db
 from app.main import app
 from app.services import fee_drag
 from app.stress_testing import evaluate_historical_stress_scenarios
-
-
-def test_amc_catalog_mf_ids_are_unique():
-    ids = [row["mf_id"] for row in AMFI_AMC_CATALOG]
-    assert len(ids) == len(set(ids))
-    names = {row["name"]: row["mf_id"] for row in AMFI_AMC_CATALOG}
-    assert names["Groww Mutual Fund"] != names["NJ Mutual Fund"]
-    assert names["HDFC Mutual Fund"] != names["Principal Mutual Fund"]
 
 
 def test_product_flags_semantics():

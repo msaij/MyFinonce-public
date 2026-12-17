@@ -65,14 +65,18 @@ def _empty_ledger():
 # --- Splits -------------------------------------------------------------------------------
 
 def test_a_split_after_entry_rescales_auto_priced_rows(client):
-    """A 10:1 split AMFI publishes after the purchase: normalize_nav_splits divides every
-    earlier NAV by 10, which leaves an auto-priced row's NAV and units on the old scale.
-    Rows with a typed NAV were rescaled; these were not, and read a tenth of their value."""
+    """A 10:1 split AMFI publishes after the purchase: once recorded, nav_adjusted reads every
+    earlier NAV divided by 10, which leaves an auto-priced row's NAV and units on the old
+    scale. Rows with a typed NAV were rescaled; these were not, and read a tenth of their value."""
     pid = new_portfolio(client)
     buy = _buy(client, pid, amount=10000, apply_stamp_duty=True, units=None)
     before = _summary(client, pid)
-    # The history as the normaliser leaves it after a 10:1 split on the latest date.
-    _sql("UPDATE nav_history SET nav = nav / 10 WHERE scheme_code = %s", (EQ,))
+    # AMFI publishes the first NAV after a 10:1 split. The split is recorded; the NAVs AMFI
+    # published before it stay exactly as they were.
+    last_nav = nav_on(EQ, d(2024, 12, 31))
+    _sql("INSERT INTO nav_history (scheme_code, nav_date, nav) VALUES (%s, %s, %s)", (EQ, d(2025, 1, 1), last_nav / 10))
+    assert db.record_nav_split_events() == {"applied": 1, "review": 0}
+    assert nav_on(EQ, d(2024, 12, 31)) == last_nav, "AMFI's figures are untouched"
     db.refresh_summary_table()
     after = _summary(client, pid)
     pos = after["positions"][0]
@@ -407,7 +411,7 @@ POSITION_KEYS = {
     "cost_basis", "latest_nav", "current_value", "unrealised_gain", "unrealised_pct", "realised_gain", "dividend_income",
     "dividend_reinvested", "stamp_duty", "total_invested", "total_redeemed", "day_change", "day_base", "xirr_pct",
     "xirr_note", "xirr_available_on", "first_date", "txn_count", "portfolio_ids", "is_closed", "flags", "asset_class",
-    "prev_nav_date", "weight_pct", "earning_now_pct", "earning_now_per_day", "earning_now_method", "earning_now_from",
+    "prev_nav_date", "move_market_days", "weight_pct", "earning_now_pct", "earning_now_per_day", "earning_now_method", "earning_now_from",
     "earning_now_to", "earning_now_behind",
     "sell_now_value", "sell_now_stt", "sell_now_profit", "sell_now_note",
 }
@@ -487,19 +491,105 @@ def test_the_ledger_is_never_left_in_the_browsers_cache(client):
         assert client.get(path).headers["cache-control"] == "no-store", path
 
 
-def test_backup_status_says_when_a_backup_is_due(client):
+@pytest.fixture()
+def backup_dir(tmp_path, monkeypatch):
+    from app.core.config import settings
+    from app.services import holdings_autobackup
+    monkeypatch.setattr(settings, "holdings_backup_dir", str(tmp_path))
+    monkeypatch.setattr(holdings_autobackup, "_LAST_VERSION", None)
+    return tmp_path
+
+
+def test_the_ledger_is_backed_up_automatically_and_the_page_never_asks(client, backup_dir):
+    from app.services import holdings_autobackup as auto
     status = lambda: client.get("/api/holdings/backup-status").json()  # noqa: E731
     s = status()
-    assert s["last_backup_at"] is None and s["backup_due"] is False      # nothing to back up yet
+    assert s["last_backup_at"] is None and "backup_due" not in s and "remind_after_days" not in s
+    assert auto.run_once()["reason"] == "the ledger is empty" and not list(backup_dir.iterdir())
+
     pid = new_portfolio(client)
-    s = status()
-    assert s["changed_since_backup"] and s["backup_due"]
-    client.get("/api/holdings/backup.json")
-    s = status()
-    assert s["last_backup_at"] and not s["changed_since_backup"] and not s["backup_due"]
     _buy(client, pid)
+    assert status()["changed_since_backup"]
+    first = auto.run_once()["written"]
     s = status()
-    assert s["changed_since_backup"] and not s["backup_due"]           # changed, but the backup is a minute old
+    assert s["last_backup_at"] and s["last_file"] == first and not s["changed_since_backup"] and s["error"] is None
+    assert auto.run_once()["written"] is None, "nothing changed, so no new copy"
+
+    # The copy is the Download backup file. Downloading one records nothing any more.
+    import json
+    payload = json.loads((backup_dir / first).read_text(encoding="utf-8"))
+    assert payload["format"] == svc.BACKUP_FORMAT and len(payload["holding_transactions"]) == 1
+    assert client.get("/api/holdings/backup.json").json()["holding_transactions"] == payload["holding_transactions"]
+    assert status()["last_file"] == first
+
+
+def test_backups_are_rotated_without_touching_other_files(client, backup_dir, monkeypatch):
+    from app.core.config import settings
+    from app.services import holdings_autobackup as auto
+    monkeypatch.setattr(settings, "holdings_backup_keep", 2)
+    keep_me = backup_dir / "my-notes.json"
+    keep_me.write_text("{}")
+    old = [backup_dir / f"holdings-2020010{i}-000000.json" for i in range(1, 4)]
+    for p in old:
+        p.write_text("{}")
+    new_portfolio(client)
+    written = auto.run_once()["written"]
+    assert sorted(p.name for p in backup_dir.iterdir()) == sorted([written, old[2].name, keep_me.name])
+
+
+def test_a_missing_folder_is_reported_not_created(client, backup_dir, monkeypatch):
+    """A folder made inside the container would vanish with it: false safety."""
+    from app.core.config import settings
+    from app.services import holdings_autobackup as auto
+    missing = backup_dir / "not-mounted"
+    monkeypatch.setattr(settings, "holdings_backup_dir", str(missing))
+    new_portfolio(client)
+    assert "does not exist" in auto.run_once()["error"] and not missing.exists()
+    s = client.get("/api/holdings/backup-status").json()
+    assert "does not exist" in s["error"] and s["error_at"]
+
+    monkeypatch.setattr(settings, "holdings_backup_dir", str(backup_dir))
+    assert auto.run_once()["written"]
+    assert client.get("/api/holdings/backup-status").json()["error"] is None
+
+
+def test_a_deleted_copy_is_written_again(client, backup_dir):
+    from app.services import holdings_autobackup as auto
+    new_portfolio(client)
+    first = auto.run_once()["written"]
+    (backup_dir / first).unlink()
+    assert auto.run_once()["reason"] == "the last copy is no longer in the folder"
+
+
+def test_a_target_edit_or_a_deletion_counts_as_a_change_since_the_backup(client, backup_dir):
+    """Targets and deleted goals or rules are in the backup, but nothing in them was read:
+    the page said "backed up" while the file no longer matched."""
+    from app.services import holdings_autobackup as auto
+    status = lambda: client.get("/api/holdings/backup-status").json()  # noqa: E731
+    pid = new_portfolio(client)
+    goal = client.post("/api/holdings/goals", json={"name": "House", "target_amount": 900000,
+                                                    "target_date": "2031-01-01", "portfolio_ids": [pid]}).json()
+    rule = client.post("/api/holdings/alert-rules", json={"kind": "stale_nav", "portfolio_id": pid}).json()
+
+    def backed_up():
+        auto.run_once()
+        assert not status()["changed_since_backup"]
+
+    backed_up()
+    con = connection.get_connection()
+    try:
+        con.execute("INSERT INTO portfolio_targets (portfolio_id, asset_class, target_pct) VALUES (%s, 'Equity', 60)", (pid,))
+    finally:
+        con.close()
+    assert status()["changed_since_backup"], "a target edit"
+
+    backed_up()
+    assert client.delete(f"/api/holdings/goals/{goal['id']}").status_code == 200
+    assert status()["changed_since_backup"], "a deleted goal"
+
+    backed_up()
+    assert client.delete(f"/api/holdings/alert-rules/{rule['id']}").status_code == 200
+    assert status()["changed_since_backup"], "a deleted alert rule"
 
 
 def test_monte_carlo_horizon_is_capped_at_what_the_page_offers(client):

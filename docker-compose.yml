@@ -87,6 +87,14 @@ services:
       # Log any statement slower than 2s. This is how the missing nav_date index
       # would have been caught in minutes instead of after a site hang.
       - "log_min_duration_statement=2000"
+      - "-c"
+      # Per-query totals (calls, time, rows, blocks read) for every statement, so the next
+      # speed-up is chosen from measured cost rather than guessed. Read them as the `mf`
+      # superuser: SELECT * FROM pg_stat_statements ORDER BY total_exec_time DESC.
+      # The extension itself is created by postgres-init/20-pg-stat-statements.sql.
+      - "shared_preload_libraries=pg_stat_statements"
+      - "-c"
+      - "pg_stat_statements.max=5000"
     volumes:
       - pgdata:/var/lib/postgresql/data
       # Run once by the image on an empty volume; dev.ps1 db-role runs it on demand.
@@ -117,15 +125,11 @@ services:
       - AMFI_DOWNLOAD_PAGE=https://www.amfiindia.com/net-asset-value/nav-download
       - AMFI_HISTORY_URL=https://portal.amfiindia.com/DownloadNAVHistoryReport_Po.aspx
       - AMFI_DAILY_URL=https://portal.amfiindia.com/spages/NAVAll.txt
-      # TEMPORARILY false (2026-09-12): the user cleared the database and wants to
-      # trigger the very first sync themselves from the browser (Data Management
-      # page) -- the daemon's unconditional startup catch-up would otherwise
-      # auto-populate a day of data within seconds of the next restart, racing
-      # them to it. Normally true (this backend is the sole writer of mutual fund
-      # data -- see app/core/config.py's docstring for the full history of why
-      # this default changed over the migration). Flip back to true once the
-      # user has run their initial sync/backfill and wants ongoing automatic
-      # scheduled updates again.
+      # The scheduled syncs (00:05 full refresh, 10:30 and 23:30 NAVs, hourly catch-up) and the
+      # startup catch-up. This backend is the sole writer of mutual fund data; see
+      # app/core/config.py's docstring for why. Set false only to keep a fresh database
+      # empty until a first sync is started by hand from Data Management (the startup
+      # catch-up would otherwise fill it within seconds of a restart).
       - ENABLE_SYNC_DAEMON=true
       - ADMIN_TOKEN=${ADMIN_TOKEN:?set ADMIN_TOKEN in .env (see .env.example)}
       - ADMIN_TOKEN_OPTIONAL=false
@@ -133,6 +137,11 @@ services:
       # Backend --reload: DEV_RELOAD=true docker compose up -d backend
       # (a reload kills a running sync; scripts\dev.ps1 backend restarts safely).
       - DEV_RELOAD=${DEV_RELOAD:-false}
+      # Automatic holdings ledger backups (app/services/holdings_autobackup.py): a verified
+      # JSON copy whenever the ledger changes, checked every 2 minutes, newest 60 kept, into
+      # the folder mounted below -- on the host, outside the database volume. The host path
+      # is passed too, only so the Holdings page can say where the copies are.
+      - HOLDINGS_BACKUP_HOST_DIR=${HOLDINGS_BACKUP_DIR:-./holdings-backups}
     command:
       - /bin/sh
       - -c
@@ -144,6 +153,7 @@ services:
         fi
     volumes:
       - ./backend:/app
+      - ${HOLDINGS_BACKUP_DIR:-./holdings-backups}:/holdings-backups
     depends_on:
       postgres:
         # `service_healthy`, not a bare `depends_on` -- Postgres takes a couple of
@@ -152,10 +162,114 @@ services:
         # alone would race it and crash on the first connect.
         condition: service_healthy
     healthcheck:
-      test: ["CMD-SHELL", "curl -f http://localhost:8000/api/health || exit 1"]
+      test: ["CMD-SHELL", "curl -f http://localhost:8000/api/health/live || exit 1"]
       interval: 10s
       timeout: 5s
       retries: 3
+
+  # --- Dagster: runs the sync jobs and backfills, each run in a container of its own ---
+  # Profile "dagster": a plain `docker compose up` does not start these. Start or update
+  # them with scripts\dev.ps1 dagster. The UI is on http://localhost:3001 (loopback only,
+  # and it has no login: anyone who can open it can start runs).
+  #
+  # Three long-running containers share one image (backend/Dockerfile.dagster, code baked
+  # in): the code server holds the job definitions, the daemon runs schedules, sensors and
+  # the run queue, the web UI shows runs. Each run is a fourth, short-lived container made
+  # from the same image by the daemon, removed when the run ends. Making those containers
+  # needs the Docker socket, which gives the daemon and the UI control of Docker on this
+  # machine -- accepted for a single-user, loopback-only setup.
+  dagster-db-init:
+    profiles: ["dagster"]
+    image: postgres:16-alpine
+    container_name: mf_dagster_db_init
+    logging: *app-logging
+    environment:
+      - PGHOST=postgres
+      - PGUSER=mf
+      - PGPASSWORD=${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env (see .env.example)}
+      - DAGSTER_DB_USER=${DAGSTER_DB_USER:-dagster}
+      - DAGSTER_DB_PASSWORD=${DAGSTER_DB_PASSWORD:-}
+    volumes:
+      - ./scripts/dagster-db-init.sh:/usr/local/bin/dagster-db-init.sh:ro
+    entrypoint: ["/bin/sh", "/usr/local/bin/dagster-db-init.sh"]
+    restart: "no"
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  dagster-code:
+    profiles: ["dagster"]
+    build:
+      context: ./backend
+      dockerfile: Dockerfile.dagster
+    image: myfinonce-dagster
+    container_name: mf_dagster_code
+    restart: unless-stopped
+    logging: *app-logging
+    environment: &dagster-env
+      - DATABASE_URL=postgresql://${APP_DB_USER:-mf_app}:${APP_DB_PASSWORD:?set APP_DB_PASSWORD in .env (see .env.example)}@postgres:5432/mutual_funds
+      - DAGSTER_PG_HOST=postgres
+      - DAGSTER_PG_DB=dagster
+      - DAGSTER_PG_USER=${DAGSTER_DB_USER:-dagster}
+      - DAGSTER_PG_PASSWORD=${DAGSTER_DB_PASSWORD:-}
+      - DAGSTER_RUN_NETWORK=indian-mutual-funds_default
+      # The image each run's container is made from: this one.
+      - DAGSTER_CURRENT_IMAGE=myfinonce-dagster
+      - TZ=Asia/Kolkata
+      - AMFI_SSL_INSECURE=false
+      # The API's own scheduler and news reader must never start in a Dagster container.
+      - ENABLE_SYNC_DAEMON=false
+      - ENABLE_NEWS_DAEMON=false
+      # Tells the job tracker it runs in Dagster: no page warming here (the API warms its
+      # own), and a job shows as "in Dagster" on the page. Passed to every run (dagster.yaml).
+      - MYFINONCE_PROCESS=dagster
+    command: ["dagster", "api", "grpc", "-h", "0.0.0.0", "-p", "4000", "-m", "app.orchestration.definitions"]
+    # Healthy once it answers over gRPC, so the daemon and UI start against loaded definitions
+    # rather than logging "code server unreachable" for its first few seconds.
+    healthcheck:
+      test: ["CMD", "dagster", "api", "grpc-health-check", "-p", "4000"]
+      interval: 10s
+      timeout: 10s
+      retries: 6
+      start_period: 20s
+    depends_on:
+      dagster-db-init:
+        condition: service_completed_successfully
+
+  dagster-daemon:
+    profiles: ["dagster"]
+    image: myfinonce-dagster
+    # Built by dagster-code (above), never on a registry: without this, compose tries to pull it.
+    pull_policy: never
+    container_name: mf_dagster_daemon
+    restart: unless-stopped
+    logging: *app-logging
+    environment: *dagster-env
+    command: ["dagster-daemon", "run", "-w", "/opt/dagster/workspace.yaml"]
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    depends_on:
+      dagster-code:
+        condition: service_healthy
+
+  dagster-webserver:
+    profiles: ["dagster"]
+    image: myfinonce-dagster
+    pull_policy: never  # built by dagster-code
+    container_name: mf_dagster_webserver
+    restart: unless-stopped
+    logging: *app-logging
+    environment: *dagster-env
+    command: ["dagster-webserver", "-h", "0.0.0.0", "-p", "3000", "-w", "/opt/dagster/workspace.yaml"]
+    ports:
+      # Loopback only: the UI has no login, and can start any job.
+      - "127.0.0.1:3001:3000"
+    volumes:
+      # To stop or re-run a run's container from the UI.
+      - /var/run/docker.sock:/var/run/docker.sock
+    depends_on:
+      dagster-code:
+        condition: service_healthy
 
   # Sidecar that publishes Postgres 5432 on the host. Usage:
   #   docker compose --profile dbports up -d

@@ -192,7 +192,7 @@ export function SearchCombobox({
               key={scheme.scheme_code}
               type="button"
               className={`block w-full border-b px-3.5 py-2.5 text-left transition-colors last:border-b-0 ${
-                idx === highlightIndex ? "!bg-blue-50/80 dark:!bg-blue-950/60" : "hover:bg-slate-100/60 dark:hover:bg-slate-800/60"
+                idx === highlightIndex ? "!bg-blue-50/80" : "hover:bg-slate-100/60"
               }`}
               style={{ borderColor: "var(--mf-border)" }}
               onMouseEnter={() => setHighlightIndex(idx)}

@@ -201,10 +201,12 @@ export function robustRange(values: number[], pad = 0.12): { range: [number, num
   return { range, outside: v.filter((x) => x < range[0] || x > range[1]).length };
 }
 
-/** "29 Jun" for a week starting then, "Jul 2026" for a month. */
-export function periodLabel(iso: string, unit: "week" | "month" | null | undefined): string {
+/** "29 Jun" for a week starting then, "Jul 2026" for a month, "Q3 2026" for a quarter, "2026" for a year. */
+export function periodLabel(iso: string, unit: "week" | "month" | "quarter" | "year" | null | undefined): string {
   const d = new Date(`${iso.slice(0, 10)}T00:00:00Z`);
   if (Number.isNaN(d.getTime())) return iso;
+  if (unit === "year") return String(d.getUTCFullYear());
+  if (unit === "quarter") return `Q${Math.floor(d.getUTCMonth() / 3) + 1} ${d.getUTCFullYear()}`;
   return unit === "month"
     ? d.toLocaleDateString("en-GB", { month: "short", year: "numeric", timeZone: "UTC" })
     : d.toLocaleDateString("en-GB", { day: "numeric", month: "short", timeZone: "UTC" });

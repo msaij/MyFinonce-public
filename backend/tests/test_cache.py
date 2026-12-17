@@ -157,3 +157,77 @@ def test_a_failed_computation_is_not_handed_to_the_requests_that_waited():
     # One request saw the failure it caused; the others each computed for themselves.
     assert sum(isinstance(r, RuntimeError) for r in results) == 1
     assert results.count("ok") == 2
+
+
+def test_a_module_cache_registered_on_clear_is_dropped_with_the_rest(monkeypatch):
+    """factor_model and quant_analytics keep caches keyed on a series' length and end points;
+    they outlived a NAV restatement in the middle of the series until a restart."""
+    monkeypatch.setattr(cache, "_clear_hooks", [])
+    calls = []
+    cache.on_clear(lambda: calls.append("a"))
+
+    def broken():
+        raise RuntimeError("boom")
+
+    cache.on_clear(broken)
+    cache.on_clear(lambda: calls.append("b"))
+    cache.clear_all_caches()
+    assert calls == ["a", "b"], "a failing hook does not stop the others"
+
+
+def test_the_analytics_caches_follow_a_data_change():
+    from app import factor_model, quant_analytics
+    from app.db.connection import bump_data_version
+
+    quant_analytics._ts_cache[("k",)] = (pd.DataFrame(), {})
+    factor_model._attr_cache[("k",)] = {}
+    factor_model._figs_cache[("k", "")] = {}
+    factor_model._cached_base_factor_df = pd.DataFrame({"mkt": [0.01]})
+    bump_data_version()
+    assert quant_analytics._ts_cache == {} and factor_model._attr_cache == {} and factor_model._figs_cache == {}
+    assert factor_model._cached_base_factor_df is None
+
+
+def test_the_factor_panel_survives_a_clear_landing_as_its_lock_is_released(monkeypatch):
+    """The panel was returned by reading the global after the lock: a data change that set it
+    to None in between made the factor endpoints fail with None.copy()."""
+    from app import factor_model
+
+    panel = pd.DataFrame({"mkt": [0.01, 0.02]})
+
+    class ClearOnRelease:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            factor_model._cached_base_factor_df = None        # the clear lands right here
+            return False
+
+    monkeypatch.setattr(factor_model, "_factor_lock", ClearOnRelease())
+    monkeypatch.setattr(factor_model, "_cached_base_factor_df", None)
+    monkeypatch.setattr(factor_model, "_compute_base_factor_returns", lambda rf_daily: (panel, {"n_obs": 2}))
+    got, source = factor_model._load_base_factor_panel()
+    assert got.equals(panel) and source == {"n_obs": 2}
+
+
+def test_a_timeseries_computed_across_a_data_change_is_not_stored(monkeypatch):
+    import datetime
+    import numpy as np
+    from app import quant_analytics as qa
+
+    monkeypatch.setattr(qa, "_ts_cache", {})
+    raw = pd.DataFrame({"nav_date": pd.date_range("2024-01-01", periods=120, freq="D"),
+                        "nav": 10.0 * np.cumprod(np.full(120, 1.001))})
+    real = qa.cadence_obs_per_year
+
+    def changing(*a, **k):
+        cache.clear_all_caches()                              # a sync lands mid-computation
+        return real(*a, **k)
+
+    monkeypatch.setattr(qa, "cadence_obs_per_year", changing)
+    qa.prepare_fund_timeseries(raw, datetime.date(2024, 2, 1), datetime.date(2024, 4, 29))
+    assert qa._ts_cache == {}, "a pre-change result must not be stored after the change"
+
+    monkeypatch.setattr(qa, "cadence_obs_per_year", real)
+    qa.prepare_fund_timeseries(raw, datetime.date(2024, 2, 1), datetime.date(2024, 4, 29))
+    assert len(qa._ts_cache) == 1, "and without a change it is"

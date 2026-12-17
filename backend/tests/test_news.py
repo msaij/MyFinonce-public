@@ -855,6 +855,36 @@ def test_unknown_schema_head_refuses_instead_of_rerunning(pg_db):
         con.close()
 
 
+def test_an_up_to_date_schema_is_not_restamped_and_old_rows_collapse_to_the_head(pg_db, monkeypatch):
+    """Every start used to DELETE the version row and INSERT it again, outside a transaction:
+    a crash in between left the table empty, and the next start re-ran every migration."""
+    head = migrate.MIGRATIONS[-1][0]
+    statements = []
+    real_execute = connection.PooledCursor.execute
+
+    def spy(self, query, params=None):
+        statements.append(str(query))
+        return real_execute(self, query, params)
+
+    monkeypatch.setattr(connection.PooledCursor, "execute", spy)
+    migrate.run_migrations()                                  # already at the head
+    assert not [s for s in statements if "DELETE FROM alembic_version" in s]
+    monkeypatch.undo()
+
+    con = connection.get_connection()
+    try:
+        older = migrate.MIGRATIONS[-2][0]
+        con.execute("INSERT INTO alembic_version (version_num) VALUES (%s)", (older,))   # an old two-row table
+    finally:
+        con.close()
+    migrate.run_migrations()
+    con = connection.get_connection()
+    try:
+        assert [r[0] for r in con.execute("SELECT version_num FROM alembic_version").fetchall()] == [head]
+    finally:
+        con.close()
+
+
 # --- R20: daemon schedule ---------------------------------------------------------------------
 
 

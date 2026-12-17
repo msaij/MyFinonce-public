@@ -16,7 +16,11 @@ class MetaStatus(BaseModel):
     nav_count: int
     file_size_mb: float
     min_date: Optional[datetime.date]
+    #: The newest NAV stored, which liquid and overnight funds push ahead of the market
+    #: (weekend NAVs published on Friday). Pages end their windows at market_date.
     max_date: Optional[datetime.date]
+    #: The newest date most funds' NAVs have reached; see db/freshness.py.
+    market_date: Optional[datetime.date] = None
     db_path: str
     is_stale: bool
     expected_date: Optional[datetime.date]

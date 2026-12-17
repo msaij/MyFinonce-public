@@ -2,7 +2,7 @@
 
 import { useEffect } from "react";
 
-/** Every page's last line of defence (the Calculator has its own, app/calculator/error.tsx):
+/** Every page's last line of defence (Tools has its own, app/calculator/error.tsx):
  *  an error anywhere outside a chart shows this instead of Next's blank "Application error".
  *  "Try again" re-renders the page; "Reload" fetches it afresh, which is what a
  *  ChunkLoadError after a rebuild needs. */

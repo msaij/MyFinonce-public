@@ -9,12 +9,12 @@ import psycopg
 import pytest
 from fastapi.testclient import TestClient
 
+from app.core.cache import clear_all_caches
 from app.db import connection
 from app.db import queries as db
 from app.main import app
 from app.services import holdings_insights as insights_svc
 from app.services import holdings_planning as planning
-from app.services import plan_matcher
 from tests.holdings_support import add_ok, business_days, new_portfolio, seed
 
 d = datetime.date
@@ -35,9 +35,9 @@ def client(pg_db):
         {DIRECT: nav_path(eq), REGULAR: nav_path(eq - 0.00004), LIQUID: nav_path(np.full(len(days), 0.00025)),
          DEAD: [(day, 10.0 + 0.01 * i) for i, day in enumerate(days[: len(days) // 2])]},   # stops publishing mid-2023
     )
-    plan_matcher._cached_pairs_dict = None
+    # The Direct/Regular pairs are cached market data: read them from these schemes.
+    clear_all_caches()
     yield TestClient(app)
-    plan_matcher._cached_pairs_dict = None
 
 
 def _buy(c, pid, code, date, amount):

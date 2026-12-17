@@ -1,0 +1,105 @@
+# The Dagster instance: where it keeps run history, and how it starts runs. Baked into the
+# Dagster image at $DAGSTER_HOME; secrets come from the environment, never from this file.
+
+# Runs, their logs, schedules and sensor state, in a database of their own on the app's
+# Postgres server (scripts/dagster-db-init.sh creates it), under a login that cannot touch
+# the app's tables. Host, database and network come from the environment
+# (docker-compose.yml sets them), so a throwaway stack can be pointed elsewhere to test.
+storage:
+  postgres:
+    postgres_db:
+      hostname:
+        env: DAGSTER_PG_HOST
+      # The driver, named: SQLAlchemy 2.1 made psycopg 3 the default for "postgresql", and
+      # Dagster's storage then failed on its first NOTIFY (seen 2026-11-22 with 1.13.20).
+      scheme: postgresql+psycopg2
+      port: 5432
+      db_name:
+        env: DAGSTER_PG_DB
+      username:
+        env: DAGSTER_PG_USER
+      password:
+        env: DAGSTER_PG_PASSWORD
+
+# Runs wait in a queue the daemon works through (the default coordinator once `concurrency`
+# is set; its limits live here, not under run_coordinator, which Dagster then refuses).
+concurrency:
+  runs:
+    # The AMFI downloads (pool below, 5) plus one more: a nightly sync, the 06:00 day or a
+    # finalize never waits behind a backfill. A NAV-history run uses ~300 MB (cap 1 GB below).
+    max_concurrent_runs: 6
+    # Two writers of the same data never even start together: the write lock would make the
+    # second wait anyway, holding a container while it does. NAV-history runs carry no such
+    # label on purpose: they download in parallel and only their storing takes turns.
+    tag_concurrency_limits:
+      - key: myfinonce/writes
+        value: nav
+        limit: 1
+      - key: myfinonce/writes
+        value: ter
+        limit: 1
+  # Runs talking to AMFI at once, per pool: `amfi_history` for the NAV history. A day's report
+  # is ~1 MB and ~5 s, and the write lock was held ~10% of the time with none waiting at 3
+  # runs (23 Nov): runs spend their time on AMFI, so more of them go proportionally faster
+  # until AMFI pushes back. Keep it under max_concurrent_runs, and lower it if retries (a
+  # run's `requests` above its `days`) climb past ~10%. Change it live, with no deploy, on
+  # the UI's Deployment > Concurrency page or `dagster instance concurrency set amfi_history <n>`.
+  # `run` granularity: a run waiting for a slot stays queued and holds no container.
+  pools:
+    default_limit: 5
+    granularity: run
+
+# Every run in a container of its own, made from the code server's image and removed when
+# the run ends. The container joins the app's network to reach Postgres, gets only the
+# variables listed, and is capped so one runaway job cannot starve the API or the database.
+run_launcher:
+  module: dagster_docker
+  class: DockerRunLauncher
+  config:
+    network:
+      env: DAGSTER_RUN_NETWORK
+    env_vars:
+      - DATABASE_URL
+      - DAGSTER_PG_HOST
+      - DAGSTER_PG_DB
+      - DAGSTER_PG_USER
+      - DAGSTER_PG_PASSWORD
+      - TZ
+      - AMFI_SSL_INSECURE
+      - MYFINONCE_PROCESS
+      - ENABLE_SYNC_DAEMON
+      - ENABLE_NEWS_DAEMON
+    container_kwargs:
+      auto_remove: true
+      # A ceiling, not a reservation: a run uses what it needs, and only a run that goes past
+      # it is stopped (and marked failed), never Postgres or the API, which the kernel would
+      # otherwise pick when the 7.6 GB VM runs out. Measured 23 Nov: NAV-history runs peak
+      # ~290 MB (the split repair works inside Postgres); the full refresh peaked at 791 MiB
+      # (sampled every 3 s, so a little more in truth), too close to the 1 GB this was. One
+      # limit applies to every run from this code location (dagster-docker has no per-job
+      # one), so it is sized for the heaviest job; measure before adding a heavier one.
+      mem_limit: 1536m
+
+# A run whose container died (killed, out of memory, Docker restarted) is marked failed
+# instead of showing "running" for good.
+run_monitoring:
+  enabled: true
+  poll_interval_seconds: 60
+
+# The app's own log lines in each run's log in the UI, as they happen: which step a full
+# refresh is on and how long the last one took, what AMFI's file held, what was stored.
+# Without this a run showed "Started execution" and then nothing until its one-line summary
+# five minutes later -- and its stdout went with its container (auto_remove above). The
+# app names most of its loggers by component; "app" covers the ones named by module.
+python_logs:
+  python_log_level: INFO
+  managed_python_loggers:
+    - amfi_sync
+    - amfi_client
+    - amfi_ter_client
+    - amfi_perf_client
+    - warm
+    - app
+
+telemetry:
+  enabled: false

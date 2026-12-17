@@ -245,7 +245,7 @@ export function formatIndianInteger(intStr: string): string {
 /**
  * Formats all numbers within an in-progress or completed calculator expression with Indian commas.
  * Preserves decimal points, fractional digits, operators, brackets, functions, and signs.
- * e.g. "100000+5000.5" -> "10,00,000+5,000.5", "1000." -> "1,000."
+ * e.g. "100000+5000.5" -> "1,00,000+5,000.5", "1000." -> "1,000."
  */
 export function formatExpression(expr: string): string {
   if (!expr) return "";

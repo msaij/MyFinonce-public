@@ -9,7 +9,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.core import cache
-from app.db import connection
+from app.db import asset_class_index, connection
 from app.db import queries as db
 from app.main import app
 from tests.test_db_queries import DATES, GLOBAL_MAX, _seed_path, _seed_peer_group, db_con  # noqa: F401 (fixture)
@@ -153,7 +153,7 @@ def rotation_market(db_con):
     _refresh()
 
 
-_MARKET_FIELDS = ("periods", "market_period_median", "unit", "recent_days", "market_median", "market_recent_median")
+_MARKET_FIELDS = ("periods", "partial_last", "unit", "recent_days", "market_median", "market_recent_median")
 
 
 @pytest.mark.parametrize("asset_class", ["Equity", "Debt"])

@@ -21,6 +21,7 @@ session ends; set KEEP_TEST_DB=1 to keep it for a look with psql after a failure
 """
 
 import os
+import socket
 import threading
 
 # Before ANY app import, so Settings() is built with the news daemon off. Every
@@ -29,6 +30,11 @@ import threading
 # after a pg_db teardown that used to be the live one. Only test_news.py turned it
 # off; the eight other TestClient files did not.
 os.environ["ENABLE_NEWS_DAEMON"] = "false"
+# Likewise the data-version watcher: polling every few seconds across tests, it would clear
+# caches mid-test whenever another test's fixture rebuilt sync_meta.
+os.environ["ENABLE_DATA_VERSION_WATCHER"] = "false"
+# And the automatic ledger backup, which would write files wherever the setting points.
+os.environ["ENABLE_HOLDINGS_AUTOBACKUP"] = "false"
 
 import psycopg  # noqa: E402
 import pytest  # noqa: E402
@@ -38,19 +44,61 @@ from app.core.config import settings  # noqa: E402
 
 # Covers the case where something imported app.core.config before this file ran.
 settings.enable_news_daemon = False
+settings.enable_data_version_watcher = False
+settings.enable_holdings_autobackup = False
 # TestClient's default Host. Only here, so the running app never answers to it.
 settings.allowed_hosts += ",testserver"
 
 # Derived from the app's own DSN so this works unchanged in the container (where
 # the host is `postgres`) and against any other server via DATABASE_URL.
 _APP_DSN = os.environ.get("DATABASE_URL", settings.database_url)
-TEST_DB_NAME = f'{os.environ.get("TEST_DB_NAME", "mutual_funds_test")}_{os.getpid()}'
+# The host as well as the pid: two runs in two containers (the API image and the Dagster
+# image, side by side) usually share a pid -- each is process 1 or 7 in its own container --
+# and so shared one database, each dropping the other's tables mid-test (22 Nov 2026). Kept
+# to what an unquoted identifier allows, and well under Postgres's 63-character limit.
+TEST_DB_NAME = "{}_{}_{}".format(
+    os.environ.get("TEST_DB_NAME", "mutual_funds_test"),
+    "".join(c for c in socket.gethostname().lower() if c.isalnum())[:16],
+    os.getpid(),
+)
 _NEWS_DAEMON_THREAD_NAME = "News_Ingestion_Daemon"
 
 
 def _dsn_for(database: str) -> str:
     base, _, _old = _APP_DSN.rpartition("/")
     return f"{base}/{database}"
+
+
+def _drop_abandoned_test_databases(con) -> None:
+    """Drops the test databases earlier runs left behind. A run drops its own at the end,
+    but one that is killed first (Ctrl+C, a container restart) never gets there: 10 of them
+    had piled up by 2026-11-22. Only this file's own naming (<prefix>_<pid>) is touched, only
+    for a process that no longer exists, and never with FORCE -- Postgres refuses to drop a
+    database anyone is connected to, so a run going on beside this one is left alone even
+    if its pid is from another machine or container (a run holds pooled connections open
+    throughout). Names are <prefix>_<host>_<pid>, or <prefix>_<pid> from before the host
+    was added; only a run on this host can be checked for being alive."""
+    base = os.environ.get("TEST_DB_NAME", "mutual_funds_test")
+    _, my_host, _ = TEST_DB_NAME.rsplit("_", 2)
+    for (name,) in con.execute("SELECT datname FROM pg_database WHERE datname LIKE %s",
+                               (base.replace("_", r"\_") + r"\_%",)).fetchall():
+        if name == TEST_DB_NAME:
+            continue
+        parts = name[len(base) + 1:].split("_")
+        if not parts[-1].isdigit() or len(parts) > 2:
+            continue  # not one of this file's names
+        if len(parts) == 2 and parts[0] == my_host:
+            try:
+                os.kill(int(parts[1]), 0)
+                continue  # that process is alive here: its run may still be going
+            except ProcessLookupError:
+                pass
+            except (PermissionError, OverflowError):
+                continue
+        try:
+            con.execute(f'DROP DATABASE IF EXISTS "{name}"')
+        except psycopg.Error:
+            pass  # in use by a run elsewhere: not abandoned after all
 
 
 def _ensure_test_database() -> str:
@@ -61,6 +109,7 @@ def _ensure_test_database() -> str:
     database keeps this from depending on the app database existing yet."""
     test_dsn = _dsn_for(TEST_DB_NAME)
     with psycopg.connect(_dsn_for("postgres"), autocommit=True) as con:
+        _drop_abandoned_test_databases(con)
         exists = con.execute(
             "SELECT 1 FROM pg_database WHERE datname = %s", (TEST_DB_NAME,)
         ).fetchone()
@@ -122,6 +171,32 @@ def _never_the_live_database(test_database_url):
     if os.environ.get("KEEP_TEST_DB") != "1":
         with psycopg.connect(_dsn_for("postgres"), autocommit=True) as con:
             con.execute(f'DROP DATABASE IF EXISTS "{TEST_DB_NAME}" WITH (FORCE)')
+
+
+@pytest.fixture(autouse=True)
+def _no_page_warming_carried_over():
+    """services.warm remembers the windows pages asked for, and a sync job that changes data
+    recomputes them. Carried from one test into another's sync, that would run real market
+    queries the second test never asked for."""
+    from app.services import warm
+
+    warm.forget()
+    yield
+    warm.forget()
+
+
+@pytest.fixture(autouse=True)
+def _no_live_dagster(monkeypatch):
+    """The API asks Dagster's GraphQL API for the NAV history and to launch runs; under pytest
+    it answers "unavailable" unless a test replaces dagster._gql, so no test can read from,
+    or launch a run in, the Dagster a test container may well be able to reach."""
+    from app.services import dagster
+
+    def unavailable(*_a, **_k):
+        raise dagster.DagsterUnavailable("Dagster is not reachable under pytest.")
+
+    monkeypatch.setattr(dagster, "_gql", unavailable)
+    dagster._backfill_cache.update(at=0.0, running=False)
 
 
 @pytest.fixture(autouse=True)

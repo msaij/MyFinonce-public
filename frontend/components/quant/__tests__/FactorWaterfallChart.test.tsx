@@ -83,7 +83,7 @@ describe("FactorWaterfallChart - buildFactorWaterfallFigure", () => {
     expect(trace.text).toEqual(["+1.20%", "+8.50%", "9.70%"]);
   });
 
-  it("handles backend Plotly figure passthrough and dark mode styling", () => {
+  it("handles backend Plotly figure passthrough and applies the text styling", () => {
     const backendFig = {
       data: [{ type: "waterfall", x: ["Alpha"], y: [2.5] }],
       layout: { title: { text: "Backend Waterfall" } },

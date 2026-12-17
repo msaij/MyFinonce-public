@@ -11,7 +11,7 @@ projecting expected portfolio return and rupee wealth impacts.
 """
 
 import datetime
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 import pandas as pd
@@ -67,6 +67,31 @@ def _normalize_date_series(series: Any) -> pd.Series:
     if hasattr(s.dt, "tz") and s.dt.tz is not None:
         s = s.dt.tz_convert(None)
     return s.dt.normalize().astype("datetime64[ns]")
+
+
+def _deepest_fall(d: pd.DataFrame, lookback_dt: pd.Timestamp, start_dt: pd.Timestamp,
+                  end_dt: pd.Timestamp) -> Tuple[pd.Timestamp, float, pd.Timestamp, float]:
+    """(peak date, peak NAV, trough date, trough NAV) of the deepest fall inside the crisis
+    window, measured from the running peak since `lookback_dt` -- a peak before the window
+    counts, as the market's high before the crash does.
+
+    The trough used to be the window's LOWEST NAV. That is right for a crash, whose low comes
+    after its high, but a fund that rises through the window (liquid, debt, arbitrage) has its
+    lowest NAV on the window's first day, so peak and trough were the same day and its dips
+    inside read as 0.00%: an arbitrage fund that fell 0.64% in March 2020 showed -0.04%, and
+    a liquid-fund portfolio 0.00% in all three crises."""
+    s = d[(d["nav_date"] >= lookback_dt) & (d["nav_date"] <= end_dt)]
+    if s.empty:
+        s = d[d["nav_date"] <= end_dt]
+    navs = s["nav"].astype(float)
+    running_peak = navs.cummax()
+    inside = s["nav_date"] >= start_dt
+    fall = (navs / running_peak - 1.0)[inside]
+    t = fall.idxmin()
+    peak_nav = float(running_peak.loc[t])
+    # The peak's date: the last time the series stood at that level, on or before the trough.
+    peak_dt = s.loc[:t][navs.loc[:t] >= peak_nav - 1e-12]["nav_date"].iloc[-1]
+    return peak_dt, peak_nav, s.loc[t, "nav_date"], float(navs.loc[t])
 
 
 def _compute_single_scenario(
@@ -145,28 +170,7 @@ def _compute_single_scenario(
         base_result["reason"] = f"Fund was not active during this window (earliest NAV: {earliest_date})"
         return base_result
 
-    # 1. Peak identification: highest NAV from lookback up to crisis end
-    scan_peak = d_fund[(d_fund["nav_date"] >= lookback_dt) & (d_fund["nav_date"] <= end_dt)]
-    if scan_peak.empty:
-        scan_peak = crisis_fund
-
-    # We find the peak before the crisis trough
-    # Trough in crisis window:
-    trough_idx_in_crisis = crisis_fund["nav"].idxmin()
-    trough_dt = crisis_fund.loc[trough_idx_in_crisis, "nav_date"]
-    trough_nav = float(crisis_fund.loc[trough_idx_in_crisis, "nav"])
-
-    # Peak must be on or before the trough date
-    prior_peak_candidates = d_fund[(d_fund["nav_date"] >= lookback_dt) & (d_fund["nav_date"] <= trough_dt)]
-    if prior_peak_candidates.empty:
-        prior_peak_candidates = d_fund[d_fund["nav_date"] <= trough_dt]
-    if prior_peak_candidates.empty:
-        prior_peak_candidates = crisis_fund
-
-    peak_idx = prior_peak_candidates["nav"].idxmax()
-    peak_dt = prior_peak_candidates.loc[peak_idx, "nav_date"]
-    peak_nav = float(prior_peak_candidates.loc[peak_idx, "nav"])
-
+    peak_dt, peak_nav, trough_dt, trough_nav = _deepest_fall(d_fund, lookback_dt, start_dt, end_dt)
     max_dd = (trough_nav - peak_nav) / peak_nav if peak_nav > 0 else 0.0
     max_dd_pct = float(round(max_dd * 100.0, 4))
     dd_duration = int((trough_dt - peak_dt).days)
@@ -225,17 +229,10 @@ def _compute_single_scenario(
 
             b_crisis = b[(b["nav_date"] >= start_dt) & (b["nav_date"] <= end_dt)]
             if len(b_crisis) >= 3:
-                b_trough_idx = b_crisis["nav"].idxmin()
-                b_trough_dt = b_crisis.loc[b_trough_idx, "nav_date"]
-                b_trough_nav = float(b_crisis.loc[b_trough_idx, "nav"])
-
-                b_prior = b[(b["nav_date"] >= lookback_dt) & (b["nav_date"] <= b_trough_dt)]
-                if b_prior.empty:
-                    b_prior = b[b["nav_date"] <= b_trough_dt]
-                if not b_prior.empty:
-                    b_peak_nav = float(b_prior["nav"].max())
-                    bench_dd = (b_trough_nav - b_peak_nav) / b_peak_nav if b_peak_nav > 0 else 0.0
-                    bench_dd_pct = float(round(bench_dd * 100.0, 4))
+                # The same measure as the fund's, so the two drawdowns compare like for like.
+                _, b_peak_nav, _, b_trough_nav = _deepest_fall(b, lookback_dt, start_dt, end_dt)
+                bench_dd = (b_trough_nav - b_peak_nav) / b_peak_nav if b_peak_nav > 0 else 0.0
+                bench_dd_pct = float(round(bench_dd * 100.0, 4))
 
     # The scenario's own Nifty 50 figure stands in only when no benchmark series was passed
     # at all. A benchmark that was passed and did not fall has a 0.00% drawdown -- the old
@@ -335,7 +332,7 @@ def evaluate_historical_stress_scenarios(
         profile = {"scheme_code": scheme_code, "scheme_name": f"Scheme {scheme_code}"}
         df_fund = df_hist
 
-    # Check if benchmark_series passed explicitly or present in caller frame
+    # The benchmark: as passed, else the Nifty 50 (below)
     if benchmark_series is not None:
         if isinstance(benchmark_series, pd.Series):
             df_bench = pd.DataFrame({
@@ -352,30 +349,15 @@ def evaluate_historical_stress_scenarios(
         else:
             df_bench = pd.DataFrame()
     else:
-        caller_bench = None
-        try:
-            import inspect
-            cur = inspect.currentframe()
-            if cur and cur.f_back:
-                caller_bench = cur.f_back.f_locals.get("benchmark_series")
-        except Exception:
-            pass
-
-        if caller_bench is not None:
-            if isinstance(caller_bench, pd.Series):
-                df_bench = pd.DataFrame({"nav_date": _normalize_date_series(caller_bench.index), "nav": pd.to_numeric(caller_bench.values, errors="coerce")})
-            elif isinstance(caller_bench, pd.DataFrame):
-                df_bench = caller_bench.copy()
-            else:
-                df_bench = pd.DataFrame()
-        else:
-            # Get benchmark data: Bandhan Nifty 50 (118482) or fallback
-            _, df_bench = db_queries.get_scheme_profile(118482)
-            if df_bench is None or df_bench.empty:
-                # Fallback to UTI Nifty 50 (100822)
-                _, df_bench = db_queries.get_scheme_profile(100822)
-            if df_bench is None:
-                df_bench = pd.DataFrame()
+        # No benchmark passed: the Nifty 50, from an index fund's NAVs. (This used to look for
+        # a variable named `benchmark_series` among the CALLER's locals first, via inspect --
+        # any caller happening to have one would have had it used without passing it.)
+        # Bandhan Nifty 50 (118482), else UTI Nifty 50 (100822).
+        _, df_bench = db_queries.get_scheme_profile(118482)
+        if df_bench is None or df_bench.empty:
+            _, df_bench = db_queries.get_scheme_profile(100822)
+        if df_bench is None:
+            df_bench = pd.DataFrame()
 
     scenarios_list = []
     scenarios_by_id: Dict[str, Any] = {}

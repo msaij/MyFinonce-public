@@ -353,7 +353,7 @@ def backup() -> Response:
 
 @router.get("/backup-status")
 def backup_status() -> dict:
-    """When the ledger was last downloaded as a backup, and whether that is due again."""
+    """What the automatic ledger backup last did: when, to which file, and any failure."""
     return svc.backup_status()
 
 

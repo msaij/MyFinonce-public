@@ -66,7 +66,10 @@ export function buildCompareFigure(funds: CompareFund[], mode: ChartMode, amount
       name: f.display_name,
       x: pts.map((p) => p[0]),
       y: pts.map((p) => Number(p[1].toFixed(4))),
-      ...(mode === "nav" ? { customdata: sliceSeries(f.series, "0000-00-00", "9999-99-99").map((p) => p[1]) } : {}),
+      // AMFI's published NAV (the series' third element), not the split-adjusted one the growth
+      // is computed from: before a split those differ by the split's factor. Same points as the
+      // line (sliceSeries keeps every point with a value), so they stay aligned.
+      ...(mode === "nav" ? { customdata: (f.series ?? []).filter((p) => p[1] !== null).map((p) => p[2] ?? p[1]) } : {}),
       line: { color: fundColor(i), width: 2 },
       hovertemplate: `${f.display_name}: <b>${hover}</b><extra></extra>`,
     }));

@@ -6,90 +6,33 @@ import time
 from typing import Any, Dict, Generator, List, Optional, Tuple
 import urllib.request
 
+from app import plan_variant
+
 logger = logging.getLogger("amfi_client")
 
-# Complete official catalog of all 76 AMFI registered Mutual Fund houses and their portal IDs
-AMFI_AMC_CATALOG = [
-    {"mf_id": 62, "name": "360 ONE Mutual Fund"},
-    {"mf_id": 85, "name": "Abakkus Mutual Fund"},
-    {"mf_id": 39, "name": "ABN AMRO Mutual Fund"},
-    {"mf_id": 3, "name": "Aditya Birla Sun Life Mutual Fund"},
-    {"mf_id": 50, "name": "AEGON Mutual Fund"},
-    {"mf_id": 1, "name": "Alliance Capital Mutual Fund"},
-    {"mf_id": 80, "name": "Angel One Mutual Fund"},
-    {"mf_id": 53, "name": "Axis Mutual Fund"},
-    {"mf_id": 75, "name": "Bajaj Finserv Mutual Fund"},
-    {"mf_id": 48, "name": "Bandhan Mutual Fund"},
-    {"mf_id": 46, "name": "Bank of India Mutual Fund"},
-    {"mf_id": 4, "name": "Baroda BNP Paribas Mutual Fund"},
-    {"mf_id": 36, "name": "Benchmark Mutual Fund"},
-    {"mf_id": 59, "name": "BNP Paribas Mutual Fund"},
-    {"mf_id": 32, "name": "Canara Robeco Mutual Fund"},
-    {"mf_id": 81, "name": "Capitalmind Mutual Fund"},
-    {"mf_id": 84, "name": "Choice Mutual Fund"},
-    {"mf_id": 60, "name": "Daiwa Mutual Fund"},
-    {"mf_id": 31, "name": "DBS Chola Mutual Fund"},
-    {"mf_id": 38, "name": "Deutsche Mutual Fund"},
-    {"mf_id": 6, "name": "DSP Mutual Fund"},
-    {"mf_id": 47, "name": "Edelweiss Mutual Fund"},
-    {"mf_id": 40, "name": "Fidelity Mutual Fund"},
-    {"mf_id": 51, "name": "FirstRand Mutual Fund"},
-    {"mf_id": 7, "name": "Franklin Templeton Mutual Fund"},
-    {"mf_id": 8, "name": "GIC Mutual Fund"},
-    {"mf_id": 73, "name": "Groww Mutual Fund"},
-    {"mf_id": 5, "name": "Hathway Mutual Fund"},
-    {"mf_id": 9, "name": "HDFC Mutual Fund"},
-    {"mf_id": 76, "name": "Helios Mutual Fund"},
-    {"mf_id": 37, "name": "HSBC Mutual Fund"},
-    {"mf_id": 20, "name": "ICICI Prudential Mutual Fund"},
-    {"mf_id": 57, "name": "IDBI Mutual Fund"},
-    {"mf_id": 11, "name": "IL&FS Mutual Fund"},
-    {"mf_id": 14, "name": "ING Mutual Fund"},
-    {"mf_id": 42, "name": "Invesco Mutual Fund"},
-    {"mf_id": 70, "name": "ITI Mutual Fund"},
-    {"mf_id": 82, "name": "Jio BlackRock Mutual Fund"},
-    {"mf_id": 16, "name": "JM Financial Mutual Fund"},
-    {"mf_id": 43, "name": "JPMorgan Mutual Fund"},
-    {"mf_id": 17, "name": "Kotak Mahindra Mutual Fund"},
-    {"mf_id": 56, "name": "L&T Mutual Fund"},
-    {"mf_id": 18, "name": "LIC Mutual Fund"},
-    {"mf_id": 69, "name": "Mahindra Manulife Mutual Fund"},
-    {"mf_id": 45, "name": "Mirae Asset Mutual Fund"},
-    {"mf_id": 19, "name": "Morgan Stanley Mutual Fund"},
-    {"mf_id": 55, "name": "Motilal Oswal Mutual Fund"},
-    {"mf_id": 54, "name": "Navi Mutual Fund"},
-    {"mf_id": 21, "name": "Nippon India Mutual Fund"},
-    {"mf_id": 68, "name": "NJ Mutual Fund"},
-    {"mf_id": 78, "name": "Old Bridge Mutual Fund"},
-    {"mf_id": 58, "name": "PGIM India Mutual Fund"},
-    {"mf_id": 64, "name": "PPFAS Mutual Fund"},
-    {"mf_id": 10, "name": "Principal Mutual Fund"},
-    {"mf_id": 13, "name": "quant Mutual Fund"},
-    {"mf_id": 41, "name": "Quantum Mutual Fund"},
-    {"mf_id": 74, "name": "Samco Mutual Fund"},
-    {"mf_id": 22, "name": "SBI Mutual Fund"},
-    {"mf_id": 67, "name": "Shriram Mutual Fund"},
-    {"mf_id": 2, "name": "Standard Chartered Mutual Fund"},
-    {"mf_id": 33, "name": "Sundaram Mutual Fund"},
-    {"mf_id": 25, "name": "Tata Mutual Fund"},
-    {"mf_id": 26, "name": "Taurus Mutual Fund"},
-    {"mf_id": 72, "name": "Trust Mutual Fund"},
-    {"mf_id": 79, "name": "Unifi Mutual Fund"},
-    {"mf_id": 61, "name": "Union Mutual Fund"},
-    {"mf_id": 28, "name": "UTI Mutual Fund"},
-    {"mf_id": 71, "name": "WhiteOak Capital Mutual Fund"},
-    {"mf_id": 77, "name": "Zerodha Mutual Fund"}
-]
 
 
 #: Whole-download deadlines. urlopen's `timeout` bounds each socket read, not the download:
-#: a body that trickles in a few bytes inside every timeout never ends, and the job or
-#: backfill waiting on it shows "running" for good while every other sync is refused.
-#: Several times what a healthy download takes (the daily file is ~1.5 MB, one scheme
-#: type's 89-day history report tens of MB), so they only ever end a hang.
+#: a body that trickles in a few bytes inside every timeout never ends, and the job waiting
+#: on it shows "running" for good while every other sync is refused. Several times what a
+#: healthy download takes (the daily file and a day's history report are each ~1-1.5 MB and
+#: arrive in a few seconds), so they only ever end a hang; a NAV-history run retries the day.
 DAILY_DOWNLOAD_DEADLINE_SECONDS = 180.0
-HISTORY_DOWNLOAD_DEADLINE_SECONDS = 600.0
-AMC_REPORT_DEADLINE_SECONDS = 300.0
+HISTORY_DOWNLOAD_DEADLINE_SECONDS = 120.0
+#: How long a day's history report may take to start answering. 180 s while 89-day reports
+#: were asked for (built server-side first; one took over 60 s on 2026-11-22); a day's
+#: report starts in about a second, so a request still silent after this is better retried.
+HISTORY_FIRST_BYTE_SECONDS = 60.0
+#: The pause before a failed day's next try grows from this (app/sync/nav_history.py).
+HISTORY_RETRY_PAUSE_SECONDS = 30.0
+
+#: What AMFI's history page says for a range with nothing to report -- interval funds in
+#: 2006, say. A small page carrying this sentence, unlike the bare search form (~14.5 KB) it
+#: serves when it refuses a report. Seen 2026-11-22.
+NO_DATA_MARKER = "no data found on the basis of selected parameters"
+#: A valid report with no rows, returned for such a range: every caller then treats it as
+#: done with nothing to store, where before it was retried and split as if refused.
+EMPTY_HISTORY_REPORT = "Scheme Code;NAV Name;Plan;Option;ISIN Div Payout/ISIN Growth;ISIN Div Reinvestment;Net Asset Value;Date\n"
 
 
 class TruncatedDownload(Exception):
@@ -152,6 +95,29 @@ def nav_report_is_whole(text: str) -> bool:
     return text.endswith("\n")
 
 
+def classify_history_body(text: str, framed: bool, what: str) -> Optional[str]:
+    """What AMFI's history page sent, in this order, so each check applies to what it is for:
+
+    1. A NAV report (its "Scheme Code" header): kept, unless it arrived without framing and
+       ends mid-row (cut off) -- the row check is for reports only.
+    2. AMFI's "No data found" page: EMPTY_HISTORY_REPORT, a range with nothing to report.
+    3. Anything else (the bare search form it serves when it refuses, an error page): None.
+
+    Until 2026-11-23 the cut-off check ran first, on every body: an HTML page with no Content-
+    Length and no closing newline read as a cut-off report, so a "No data found" answer could
+    be dismissed as a broken download before it was ever recognised."""
+    if "scheme code" in text[:4000].lower():
+        if not framed and not nav_report_is_whole(text):
+            logger.error(f"{what}: the body ends mid-row ({len(text):,} chars), so it was cut off")
+            return None
+        return text
+    if NO_DATA_MARKER in text.lower():
+        logger.info(f"{what}: AMFI has no data for this range.")
+        return EMPTY_HISTORY_REPORT
+    logger.warning(f"{what} is not a NAV report ({len(text):,} chars) -- the portal is likely serving its form page.")
+    return None
+
+
 def _read_nav_text(resp: Any, deadline_seconds: float, what: str) -> str:
     """A NAV report's text, read within the deadline and refused if it arrived incomplete."""
     body, framed = read_body(resp, deadline_seconds, what)
@@ -173,111 +139,33 @@ class AmfiClient:
         self.headers = {"User-Agent": user_agent}
         self.ssl_ctx = amfi_ssl_context()
 
-    def get_amc_directory(self) -> List[Dict]:
-        """
-        Discovers all mutual fund houses from AMFI live page,
-        falling back to the comprehensive built-in catalog if offline.
-        """
-        try:
-            req = urllib.request.Request(self.NAV_DOWNLOAD_PAGE, headers=self.headers)
-            with urllib.request.urlopen(req, context=self.ssl_ctx, timeout=15) as resp:
-                html = read_body(resp, 60.0, "AMC directory")[0].decode("utf-8", errors="ignore")
+    def download_history_day(self, day: datetime.date,
+                             deadline_seconds: float = HISTORY_DOWNLOAD_DEADLINE_SECONDS) -> Optional[str]:
+        """AMFI's NAV-history report for one day, every scheme type at once: the text report,
+        EMPTY_HISTORY_REPORT when AMFI says it has no data for the day, or None when the
+        request fails, arrives cut off, or is not a report at all (the portal's form page).
 
-            f_matches = re.findall(r'self\.__next_f\.push\(\[1,\s*"(.*?)"\]\)', html)
-            all_text = "".join(f_matches)
-            mfs = re.findall(r'mfId\\*":\\*"(\d+)\\*",\\*"mfName\\*":\\*"([^\\"]+)', all_text)
-
-            if mfs:
-                seen = set()
-                live_amcs = []
-                for mf_id_str, name_str in mfs:
-                    mf_id = int(mf_id_str)
-                    clean_name = name_str.strip().replace("\\u0026", "&")
-                    if mf_id not in seen:
-                        seen.add(mf_id)
-                        live_amcs.append({"mf_id": mf_id, "name": clean_name})
-                logger.info(f"Discovered {len(live_amcs)} Mutual Fund houses dynamically from AMFI portal.")
-                try:
-                    import json
-                    from app.db import queries as db
-                    db.set_sync_meta_value("amc_directory_json", json.dumps(live_amcs))
-                except Exception:
-                    pass
-                return live_amcs
-        except Exception as e:
-            logger.warning(f"Could not scrape live AMC list from AMFI ({e}). Using built-in catalog.")
-
-        return AMFI_AMC_CATALOG
-
-    def download_amc_90d_report(self, mf_id: int, from_date: datetime.date, to_date: datetime.date) -> Optional[str]:
-        """
-        Downloads past 90-day NAV report for a specific mutual fund house.
-        Dates are formatted as DD-Mon-YYYY (e.g. 05-Jun-2026).
-        """
-        frmdt_str = from_date.strftime("%d-%b-%Y")
-        todt_str = to_date.strftime("%d-%b-%Y")
-
-        url = f"{self.NAV_HISTORY_URL}?mf={mf_id}&frmdt={frmdt_str}&todt={todt_str}"
-        logger.debug(f"Requesting AMFI report: {url}")
-
+        The only history request made, by the backfill, the catch-up and the 30-day re-check
+        alike. Leaving out `tp` asks for every scheme type; checked on 2026-11-23 to be exactly
+        the three types' reports (open-ended, close-ended, interval) together on ten days from
+        2006 to 2026, every row, NAV and scheme field. Longer ranges were refused more and more
+        often (the form page, with HTTP 200), which per-type windows of 10-15 days only held
+        off; any other `tp` (0, 4) gets "No data found", indistinguishable from a day with none."""
+        day_str = day.strftime("%d-%b-%Y")
+        url = f"{self.NAV_HISTORY_URL}?frmdt={day_str}&todt={day_str}"
+        what = f"NAV history for {day_str}"
+        logger.info(f"Requesting AMFI NAV history: {url}")
         req = urllib.request.Request(url, headers=self.headers)
         try:
-            with urllib.request.urlopen(req, context=self.ssl_ctx, timeout=60) as resp:
-                if resp.status == 200:
-                    data = _read_nav_text(resp, AMC_REPORT_DEADLINE_SECONDS, f"AMC report mf_id={mf_id}")
-                    return data
-                else:
-                    logger.warning(f"HTTP {resp.status} for mf_id={mf_id}")
+            with urllib.request.urlopen(req, context=self.ssl_ctx, timeout=HISTORY_FIRST_BYTE_SECONDS) as resp:
+                if resp.status != 200:
+                    logger.warning(f"HTTP {resp.status} for {what}")
+                    return None
+                raw, framed = read_body(resp, deadline_seconds, what)
         except Exception as e:
-            logger.error(f"Error downloading 90-day report for mf_id={mf_id}: {e}")
+            logger.error(f"Error downloading {what}: {e}")
             return None
-
-    #: AMFI's scheme-type codes for the NAV-history report: open-ended, close-ended, interval.
-    #: Since ~2026-09-23 the all-AMC report is served only per type -- a request without `tp`
-    #: gets the portal's HTML form page with HTTP 200 (the failure ChunkDownloadError was
-    #: added for), and tp=4 does not exist.
-    NAV_HISTORY_SCHEME_TYPES = (1, 2, 3)
-
-    def download_bulk_historical_report(self, from_date: datetime.date, to_date: datetime.date) -> Optional[str]:
-        """
-        Downloads bulk historical NAV report for ALL funds across India for up to 90 days.
-        Dates are formatted as DD-Mon-YYYY.
-
-        One request per scheme type, joined into one text: each part carries its own
-        "Scheme Code" header, which the parser simply re-reads. All or nothing -- a part
-        that fails or comes back as anything but a report fails the whole download, because
-        callers checkpoint what they receive and a silently missing scheme type would be
-        recorded as done.
-        """
-        frmdt_str = from_date.strftime("%d-%b-%Y")
-        todt_str = to_date.strftime("%d-%b-%Y")
-        parts = []
-        for tp in self.NAV_HISTORY_SCHEME_TYPES:
-            url = f"{self.NAV_HISTORY_URL}?tp={tp}&frmdt={frmdt_str}&todt={todt_str}"
-            logger.info(f"Requesting bulk AMFI historical report: {url}")
-            req = urllib.request.Request(url, headers=self.headers)
-            try:
-                # 60s, not the old 120s: this is the same NAV-history endpoint
-                # download_amc_90d_report already calls with a 60s timeout below, just
-                # unfiltered by AMC -- there's no reason a wider report should need double the
-                # patience, and a slow/hung request here is also what the historical backfill's
-                # should_stop check waits behind (see amfi_sync._historical_backfill_worker) --
-                # failing faster halves that worst-case "Stop doesn't seem to do anything" wait.
-                with urllib.request.urlopen(req, context=self.ssl_ctx, timeout=60) as resp:
-                    if resp.status != 200:
-                        logger.warning(f"HTTP {resp.status} for bulk report tp={tp} {frmdt_str} to {todt_str}")
-                        return None
-                    body = _read_nav_text(resp, HISTORY_DOWNLOAD_DEADLINE_SECONDS,
-                                          f"bulk report tp={tp} {frmdt_str} to {todt_str}")
-            except Exception as e:
-                logger.error(f"Error downloading bulk report tp={tp} {frmdt_str} to {todt_str}: {e}")
-                return None
-            if "scheme code" not in body[:4000].lower():
-                logger.warning(f"Bulk report tp={tp} {frmdt_str} to {todt_str} is not a NAV report "
-                               f"({len(body):,} bytes) -- the portal is likely serving its form page.")
-                return None
-            parts.append(body)
-        return "\n".join(parts)
+        return classify_history_body(raw.decode("utf-8", errors="ignore"), framed, what)
 
     def download_daily_report(self) -> Optional[str]:
         """Downloads the single bulk daily closing NAV file for all funds across India."""
@@ -556,7 +444,6 @@ class AmfiClient:
                 "scheme_name": scheme_name[:500],
                 "fund_house": current_amc or default_amc,
                 "category": current_category,
-                "scheme_type": "Open Ended" if "open" in current_category.lower() else "Close Ended",
                 "plan_type": plan_type,
                 "plan_source": plan_source,
                 "option_type": option_type,
@@ -570,6 +457,10 @@ class AmfiClient:
                 # (False). A separate flag rather than a sentinel string in the value, so no
                 # sentinel can ever reach a stored row -- see amfi_sync._merge_amfi_payload.
                 "isin_reinvestment_reported": reinvest_reported,
+                # Unclaimed, bonus or legacy plan (app/plan_variant.py), read from every
+                # column that can say so: the daily file's name is the fund's base name and
+                # its Option column may say only "Growth", so the name alone loses it.
+                "plan_variant": plan_variant.detect(scheme_name, plan_raw, option_raw),
             }
 
             nav_record = {

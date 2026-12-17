@@ -76,6 +76,16 @@ class _NseSession:
 _nse = _NseSession()
 
 
+def _rows(payload: Any, what: str) -> List[Dict[str, Any]]:
+    """A listing feed's rows. NSE answers an error as an object ({"msg": ...}) with HTTP 200;
+    iterated as rows, its keys crashed the request instead of reporting NSE unavailable."""
+    if payload is None:
+        return []
+    if not isinstance(payload, list):
+        raise NseUnavailable(f"NSE {what} answered {type(payload).__name__}, not a list of issues")
+    return [r for r in payload if isinstance(r, dict)]
+
+
 # --- value cleaning ---------------------------------------------------------------------
 
 def _num(v: Any) -> Optional[float]:
@@ -122,6 +132,18 @@ def _text(v: Any) -> str:
 _ANCHOR = re.compile(r"<a\s+href=['\"]?([^'\" >]+)['\"]?[^>]*>(.*?)</a>", re.I | re.S)
 
 
+def _web_link(url: Any) -> Optional[str]:
+    """A link the page may render: http(s) only, an NSE-relative path made absolute. The
+    page shows these as <a href>, so a `javascript:` or `data:` URL in NSE's HTML would have
+    been a clickable script (the news feed validates its links the same way)."""
+    if not isinstance(url, str):
+        return None
+    url = url.strip()
+    if url.startswith("/") and not url.startswith("//"):
+        return NSE_BASE + url
+    return url if re.match(r"^https?://", url, re.I) else None
+
+
 def _info_item(title: Any, value: Any) -> Dict[str, Optional[str]]:
     """One Issue Information row. A value is plain text, a bare URL (a document on
     nsearchives), or an HTML anchor; links come back separated so the page never has to
@@ -130,7 +152,7 @@ def _info_item(title: Any, value: Any) -> Dict[str, Optional[str]]:
     url: Optional[str] = None
     m = _ANCHOR.search(text)
     if m:
-        url, text = m.group(1), re.sub(r"<[^>]+>", "", m.group(2)).strip()
+        url, text = _web_link(m.group(1)), re.sub(r"<[^>]+>", "", m.group(2)).strip()
     elif re.match(r"^https?://\S+$", text):
         url = text
         text = text.rsplit("/", 1)[-1] or text
@@ -141,7 +163,7 @@ def _info_item(title: Any, value: Any) -> Dict[str, Optional[str]]:
 
 def current_issues() -> List[Dict[str, Any]]:
     """The listing page's 'Current' tab: issues open for bidding, with NSE bid totals."""
-    rows = _nse.get_json("/api/ipo-current-issue") or []
+    rows = _rows(_nse.get_json("/api/ipo-current-issue"), "current issues")
     return [
         {
             "company": r.get("companyName"),
@@ -163,7 +185,7 @@ def current_issues() -> List[Dict[str, Any]]:
 def upcoming_issues() -> List[Dict[str, Any]]:
     """The 'Upcoming Issues' feed. NSE's own tab keeps only status 'Forthcoming'; every row
     is returned here with its status so nothing the feed carries is dropped."""
-    rows = _nse.get_json("/api/all-upcoming-issues", {"category": "ipo"}) or []
+    rows = _rows(_nse.get_json("/api/all-upcoming-issues", {"category": "ipo"}), "upcoming issues")
     return [
         {
             "company": r.get("companyName"),
@@ -218,7 +240,7 @@ def _demand_graph(g: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
         "bids_at_cutoff": _int(g.get("totalBidAtCutOff")),
         "times_subscribed": _num(g.get("noOfTimesIssueSubscribed")),
         "note": _text(g.get("note")),
-        "graph_logic_url": g.get("graphLogic"),
+        "graph_logic_url": _web_link(g.get("graphLogic")),
         "points": points,
     }
 
@@ -238,6 +260,8 @@ def issue_detail(symbol: str, series: Optional[str] = None) -> Dict[str, Any]:
     if series:
         params["series"] = series
     d = _nse.get_json("/api/ipo-detail", params) or {}
+    if not isinstance(d, dict):
+        raise NseUnavailable(f"NSE issue detail for {symbol} answered {type(d).__name__}, not an object")
 
     info = [_info_item(i.get("title"), i.get("value")) for i in (d.get("issueInfo") or {}).get("dataList") or []]
     # Row 0 is the company's name with no value; untitled rows are notices (SEBI circulars).

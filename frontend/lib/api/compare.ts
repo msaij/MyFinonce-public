@@ -1,7 +1,8 @@
 import { apiGet } from "./client";
 
-/** [ISO date, value] */
-export type Point = [string, number | null];
+/** [date, value] -- and for a fund's NAV series, AMFI's published NAV third: the value is split-
+ *  adjusted (growth reads across a unit split), the published figure is what is shown. */
+export type Point = [string, number | null, (number | null)?];
 
 export interface ComparePeriod {
   start: string;

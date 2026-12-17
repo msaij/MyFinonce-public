@@ -14,6 +14,13 @@ STATUS_LEGACY = "legacy_unverified"
 STATUS_UNKNOWN = "unknown"
 
 
+#: "Direct" or "Regular" as the plan, from which the rest of the name is plan and option
+#: detail. Not "Regular Saving(s)": that is the fund's own name (HDFC, Sundaram, Invesco and
+#: UTI Regular Savings Fund), which this used to cut down to the fund house alone -- "hdfc",
+#: "uti" -- a key any other scheme cut short the same way would have matched.
+_PLAN_MARKER = r"(direct|regular(?!\s+savings?\b))"
+
+
 def normalize_scheme_name(name: str) -> str:
     """Normalize only formatting differences; do not perform fuzzy matching.
 
@@ -21,8 +28,8 @@ def normalize_scheme_name(name: str) -> str:
     """
     text = (name or "").lower()
     text = re.sub(r"\(formerly.*?\)", "", text)
-    text = re.sub(r"[-–]\s*(direct|regular).*", "", text)
-    text = re.sub(r"\b(direct|regular)\b.*", "", text)
+    text = re.sub(rf"[-–]\s*{_PLAN_MARKER}.*", "", text)
+    text = re.sub(rf"\b{_PLAN_MARKER}\b.*", "", text)
     text = re.sub(r"[^a-z0-9]+", " ", text)
     text = re.sub(r"\b(growth|idcw|dividend|payout|reinvestment|plan|option)\b", " ", text)
     return " ".join(text.split())

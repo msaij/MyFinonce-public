@@ -1,7 +1,7 @@
 """Fee Drag Attribution Modeling Service.
 
-Computes exact multi-horizon compounding fee drag, rupee wealth erosion,
-and 3-tier gross vs net alpha attribution comparing Direct and Regular mutual fund plans.
+Computes exact multi-horizon compounding fee drag and rupee wealth erosion,
+comparing the Direct and Regular plans of one mutual fund.
 """
 
 from __future__ import annotations
@@ -106,15 +106,14 @@ def compute_fee_drag_attribution(
     regular_cagr: Optional[float] = None,
     ter_direct: Optional[float] = None,
     ter_regular: Optional[float] = None,
-    direct_alpha: float = 0.0,
-    regular_alpha: float = 0.0,
     horizons: Optional[List[str]] = None,
     initial_capital: float = 100000.0,
     direct_scheme_code: Optional[int] = None,
     regular_scheme_code: Optional[int] = None,
     conn: Any = None,
 ) -> Dict[str, Any]:
-    """Computes exact multi-horizon compounding fee drag and 3-tier gross vs net alpha isolation.
+    """Computes exact multi-horizon compounding fee drag: what the Regular plan's extra
+    expense ratio costs against the Direct plan of the same fund.
 
     Supports both:
     1. Direct numerical inputs (CAGRs as decimal fractions e.g. 0.15, TERs as decimal fractions e.g. 0.0075).
@@ -126,12 +125,13 @@ def compute_fee_drag_attribution(
       - FeeDrag_cum(T) = (W_D(T) - W_R(T)) / W_D(T) * 100%
       - CAGR Spread = (CAGR_D - CAGR_R) * 100%
       - Rupee Wealth Erosion = C_0 * (W_D(T) - W_R(T))
-      - Gross Alpha = Direct Alpha + avg(TER_Direct)
-      - Net Alpha Regular = Gross Alpha - avg(TER_Regular) = Direct Alpha - (TER_R - TER_D)
       - 3-tier drag: Total Drag = Operating Drag (W_gross - W_D) + Distribution Drag (W_D - W_R)
 
     Returns:
-      Dict with 'horizons', 'alpha_isolation', and optional 'scheme_metadata'.
+      Dict with 'horizons', 'parameters', and optional 'schemes'.
+
+    (It also returned an 'alpha_isolation' block from alphas passed in. The only HTTP caller
+    never passed any, so the block always read zero there, and no page showed it; removed.)
     """
     if horizons is None:
         horizons = ["1Y", "3Y", "5Y", "10Y"]
@@ -287,7 +287,6 @@ def compute_fee_drag_attribution(
         result: Dict[str, Any] = {
             "status": status,
             "horizons": {},
-            "alpha_isolation": None,
             "parameters": {
                 "initial_capital": initial_capital,
                 "ter_direct_pct": round(ter_direct * 100.0, 4) if ter_direct is not None else None,
@@ -311,7 +310,6 @@ def compute_fee_drag_attribution(
         return {
             "status": "unavailable",
             "horizons": {},
-            "alpha_isolation": None,
             "parameters": {"initial_capital": initial_capital},
             "message": "Missing TER or CAGR; fee-drag not invented.",
         }
@@ -364,26 +362,9 @@ def compute_fee_drag_attribution(
             "distribution_drag_wealth": round(distribution_drag_wealth, 2),
         }
 
-    # 3-Tier Alpha & Fee Attribution
-    ter_diff = (ter_regular - ter_direct) * 100.0
-    gross_alpha = direct_alpha + (ter_direct * 100.0)
-    net_alpha_d = direct_alpha
-    # If regular alpha is not passed, default to gross_alpha - ter_regular
-    net_alpha_r = regular_alpha if regular_alpha != 0.0 or direct_alpha == 0.0 else (gross_alpha - (ter_regular * 100.0))
-
-    alpha_isolation = {
-        "gross_alpha_pct": round(gross_alpha, 4),
-        "net_alpha_direct_pct": round(net_alpha_d, 4),
-        "net_alpha_regular_pct": round(net_alpha_r, 4),
-        "ter_differential_pct": round(ter_diff, 4),
-        "operating_drag_pct": round(ter_direct * 100.0, 4),
-        "distribution_drag_pct": round(ter_diff, 4),
-    }
-
     result: Dict[str, Any] = {
         "status": "ok",
         "horizons": horizon_results,
-        "alpha_isolation": alpha_isolation,
         "parameters": {
             "initial_capital": initial_capital,
             "ter_direct_pct": round(ter_direct * 100.0, 4),

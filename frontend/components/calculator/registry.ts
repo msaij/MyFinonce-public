@@ -1,7 +1,7 @@
 import type { ComponentType } from "react";
 
 import { BasicCalculator } from "./BasicCalculator";
-import { EmiCalculator } from "./EmiCalculator";
+import { LoansCalculator } from "./loans/LoansCalculator";
 
 /**
  * Every calculator on the Calculator page, in the order the page lists them. To add one:
@@ -26,10 +26,10 @@ export const CALCULATORS: CalculatorDef[] = [
     Component: BasicCalculator,
   },
   {
-    id: "emi",
-    label: "EMI",
+    id: "loans",
+    label: "Loans",
     icon: "🏦",
-    description: "Monthly instalment, total interest and the full repayment schedule for a home, car or personal loan.",
-    Component: EmiCalculator,
+    description: "All your loans in one place: EMIs, schedules, staged disbursement, rate changes, prepayments, fees, tax, and a plan to pay them off.",
+    Component: LoansCalculator,
   },
 ];

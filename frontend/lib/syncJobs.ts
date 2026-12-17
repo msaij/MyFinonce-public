@@ -5,6 +5,7 @@ import type { SyncJobKind, SyncJobRecord } from "@/lib/api/admin";
 const TRIGGERS: Record<string, string> = {
   manual: "started by you",
   "scheduled_00:05": "nightly, 00:05",
+  "scheduled_10:30": "morning, 10:30",
   "scheduled_23:30": "evening, 23:30",
   heartbeat: "hourly catch-up",
   startup: "on startup",
@@ -22,15 +23,28 @@ export function durationText(seconds: number | null | undefined): string {
   if (seconds == null || !Number.isFinite(seconds)) return "";
   const s = Math.max(0, Math.round(seconds));
   const m = Math.floor(s / 60);
+  // A backfill runs for hours: "5 h 12 min", not "312 min 5 s".
+  if (m >= 60) return `${Math.floor(m / 60)} h ${m % 60} min`;
   return m ? `${m} min ${s % 60} s` : `${s} s`;
+}
+
+/** The TER sync's download step, as the backend names it (TER_STEP in backend/app/sync/jobs.py). Pages take up
+ *  data that landed before it while a TER sync is still on this step; should the two names
+ *  ever drift apart, they only go back to waiting for the job's end. */
+export const TER_DOWNLOAD_STEP = "Syncing official TER";
+
+/** "Syncing today's NAVs 3 s · Syncing official TER 16 min 50 s": where a job's time went. */
+export function stepTimesText(steps: { step: string; seconds: number }[] | null | undefined): string {
+  return (steps ?? []).map((s) => `${s.step} ${durationText(s.seconds)}`).join(" · ");
 }
 
 const IST_OFFSET_MS = 330 * 60_000;
 
-/** The daemon's two fixed runs, in IST: the full refresh at 00:05 and the evening NAV sync
- *  at 23:30. The hourly catch-up is not listed; it only acts when one of these was missed. */
+/** The daemon's fixed runs, in IST: the full refresh at 00:05 and the NAV sync at 10:30 and
+ *  23:30. The hourly catch-up is not listed; it only acts when one of these was missed. */
 const SCHEDULE: { hour: number; minute: number; kind: "full" | "nav"; label: string }[] = [
   { hour: 0, minute: 5, kind: "full", label: "Full refresh" },
+  { hour: 10, minute: 30, kind: "nav", label: "NAV sync" },
   { hour: 23, minute: 30, kind: "nav", label: "NAV sync" },
 ];
 
@@ -74,7 +88,7 @@ export function untilText(epochSeconds: number, nowMs: number): string {
   return h ? `in ${h} h ${mins % 60} min` : `in ${mins} min`;
 }
 
-export type RefreshStepKey = "nav" | "restatement" | "splits" | "resolve" | "ter" | "rebuild" | "audit";
+export type RefreshStepKey = "nav" | "restatement" | "splits" | "resolve" | "ter" | "rebuild" | "index" | "audit";
 
 export interface RefreshStep {
   key: RefreshStepKey;
@@ -85,6 +99,9 @@ export interface RefreshStep {
    *  are then that run's, and `own` is what the full refresh itself reported. */
   newer?: SyncJobRecord;
   own?: string;
+  /** The step ran as its own job after the refresh (TER, since it left the chain), so
+   *  `newer` is that run rather than one that replaced the refresh's own figures. */
+  followed?: boolean;
 }
 
 type Step = Record<string, unknown> | undefined;
@@ -152,9 +169,11 @@ export function refreshSteps(result: Record<string, unknown> | null | undefined,
   if (sp)
     out.push({
       key: "splits",
-      name: "Unit-split repair",
+      name: "Unit splits",
       ok: !!sp.ok,
-      text: sp.ok ? `${n(sp.rows_adjusted)} rows adjusted${sp.scope ? ` (scanned ${String(sp.scope)})` : ""}` : reason(sp),
+      text: sp.ok
+        ? `${n(sp.applied)} recorded${sp.review ? `, ${n(sp.review)} for review` : ""}${sp.scope ? ` (scanned ${String(sp.scope)})` : ""}`
+        : reason(sp),
     });
   const rv = step("resolve");
   if (rv)
@@ -166,13 +185,22 @@ export function refreshSteps(result: Record<string, unknown> | null | undefined,
         ? `${n(rv.funds_in_feed)} funds in AMFI's feed · ${n(rv.resolved)} schemes matched · ${n(rv.plan_changed)} plan and ${n(rv.option_changed)} option labels corrected · ${n(rv.riskometer_changed)} riskometers changed` +
           (typeof rv.plan_conflicts === "number" && rv.plan_conflicts > 0
             ? ` · ${n(rv.plan_conflicts)} plan${rv.plan_conflicts === 1 ? "" : "s"} left as AMFI states them though the NAVs disagree`
-            : "")
+            : "") +
+          (rv.snapshot_refused ? ` · AUM snapshot not replaced: ${String(rv.snapshot_refused)}` : "")
         : reason(rv),
     });
   const ter = step("ter");
   if (ter) out.push(withNewer({ key: "ter", name: "Official TER", ok: !!ter.ok, text: String(ter.message ?? "") }, "ter"));
   const rb = step("rebuild");
   if (rb && !rb.ok) out.push({ key: "rebuild", name: "Performance-table rebuild", ok: false, text: reason(rb) });
+  const ix = step("index");
+  if (ix)
+    out.push({
+      key: "index",
+      name: "Asset-class index",
+      ok: !!ix.ok,
+      text: ix.ok ? `${n(ix.rows)} daily levels rebuilt, ${String(ix.scope ?? "")}` : reason(ix),
+    });
   const audit = step("audit");
   if (audit) {
     const s = audit.summary as Record<string, number> | undefined;
@@ -185,59 +213,13 @@ export function refreshSteps(result: Record<string, unknown> | null | undefined,
         : reason(audit),
     });
   }
-  return out;
-}
-
-/** How a finished backfill ended, as the page should say it. Fields are optional because a
- *  backend from before `outcome` existed still answers; that case reads neutrally. */
-export interface BackfillEnd {
-  outcome?: string | null;
-  finished_at: number | null;
-  last_error?: string | null;
-  records_added?: number;
-  /** NAV backfill. */
-  failed_chunks?: number;
-  splits_error?: string | null;
-  /** TER backfill. */
-  failed_months?: number;
-  partial_months?: number;
-}
-
-export interface BackfillEndBanner {
-  level: "info" | "warning" | "danger";
-  text: string;
-}
-
-/** The banner under a backfill once it is no longer running. It used to say "completed!"
- *  after a Stop, an abort, or a run whose every chunk failed, and hid the last error. */
-export function backfillEndBanner(kind: "nav" | "ter", s: BackfillEnd | null | undefined): BackfillEndBanner | null {
-  if (!s?.finished_at) return null;
-  const at = whenText(s.finished_at);
-  const what = kind === "nav" ? "Backfill" : "TER backfill";
-  const stored = kind === "nav" ? ` Stored ${n(s.records_added ?? 0)} NAVs.` : ` Stored ${n(s.records_added ?? 0)} TER records.`;
-  const err = s.last_error ? ` Last error: ${s.last_error}` : "";
-  switch (s.outcome) {
-    case "completed": {
-      const partial = kind === "ter" && (s.partial_months ?? 0) > 0
-        ? ` ${n(s.partial_months)} month${s.partial_months === 1 ? " was" : "s were"} missing a few pages and will be fetched again by the next run.`
-        : "";
-      return { level: partial ? "warning" : "info", text: `${what} completed at ${at}.${stored}${partial}` };
-    }
-    case "stopped":
-      return { level: "warning", text: `${what} stopped at ${at}.${stored} Start it again to resume where it stopped.` };
-    case "failed": {
-      const units = kind === "nav" ? s.failed_chunks ?? 0 : s.failed_months ?? 0;
-      const unitText = units
-        ? ` ${n(units)} ${kind === "nav" ? "chunk" : "month"}${units === 1 ? "" : "s"} failed and will be retried by the next run.`
-        : "";
-      const splits = s.splits_error ? ` The closing unit-split repair failed: ${s.splits_error}` : "";
-      return { level: "warning", text: `${what} finished at ${at} with problems.${stored}${unitText}${splits}${unitText ? err : ""}` };
-    }
-    case "aborted":
-      return { level: "danger", text: `${what} aborted at ${at}.${stored}${err}` };
-    default:
-      return { level: "info", text: `${what} ended at ${at}.${stored}${err}` };
+  if (!ter) {
+    // A refresh since TER left the chain: it runs as its own job straight after.
+    const followed = newerRun(last, "ter");
+    if (followed)
+      out.push({ key: "ter", name: "Official TER", ok: followed.ok, text: followed.message || (followed.ok ? "done" : "failed"), newer: followed, followed: true });
   }
+  return out;
 }
 
 /** Epoch seconds -> "28 Sep, 00:09 IST". Always IST, and labelled: the schedule is stated in

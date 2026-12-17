@@ -14,6 +14,7 @@ Verifies:
 import math
 import numpy as np
 import pandas as pd
+import pytest
 
 from app.stress_testing import (
     evaluate_historical_stress_scenarios,
@@ -21,6 +22,11 @@ from app.stress_testing import (
     generate_stress_figure,
     HISTORICAL_SCENARIOS,
 )
+
+# A replay with no benchmark passed reads the Nifty 50 index fund from the database. Without
+# a fresh test database these tests read whatever tables the previous test left -- and failed
+# with UndefinedTable when run on their own.
+pytestmark = pytest.mark.usefixtures("pg_db")
 
 
 class TestParametricFactorShockSimulation:
@@ -221,3 +227,36 @@ def test_all_nan_crisis_window_is_reported_unavailable():
     df = pd.DataFrame({"nav_date": dates, "nav": 100.0})
     df.loc[(df["nav_date"] >= "2020-02-15") & (df["nav_date"] <= "2020-04-15"), "nav"] = None
     assert evaluate_historical_stress_scenarios(1, df_hist=df)["covid_march_2020"]["available"] is False
+
+def test_a_fund_that_rises_through_the_crisis_still_shows_its_dip():
+    """Liquid, debt and arbitrage funds rise through a crisis with a dip inside it. The trough
+    was the window's LOWEST NAV -- its first day, for such a fund -- so peak and trough were
+    the same day and the dip read 0.00% (arbitrage fund 130773: -0.04% for a 0.64% fall)."""
+    import pandas as pd
+    from app import stress_testing as st
+
+    dates = pd.date_range("2020-01-01", "2020-06-30", freq="D")
+    nav = [100 + 0.02 * i for i in range(len(dates))]
+    dip_at = list(dates).index(pd.Timestamp("2020-03-20"))
+    for j in range(5):                     # a 0.6% dip around 20 March, then the climb resumes
+        nav[dip_at + j] = nav[dip_at - 1] * (1 - 0.006 * (1 - abs(j - 2) / 3))
+    res = st.evaluate_historical_stress_scenarios(pd.DataFrame({"nav_date": dates, "nav": nav}))
+    covid = next(s for s in res["scenarios"] if s["id"] == "covid_march_2020")
+    assert covid["max_drawdown_pct"] == pytest.approx(-0.6, abs=0.01)
+    assert covid["trough_date"] == "2020-03-22"
+
+
+def test_a_crash_is_measured_from_its_high_before_the_window():
+    import pandas as pd
+    from app import stress_testing as st
+
+    dates = pd.date_range("2020-01-01", "2020-06-30", freq="D")
+    # Peaks on 10 Feb (before the window opens on the 15th), falls 30% to 23 March, recovers.
+    peak, trough = pd.Timestamp("2020-02-10"), pd.Timestamp("2020-03-23")
+    nav = [100 + 10 * min(1, (d - dates[0]).days / 40) if d <= peak else
+           (110 - 33 * (d - peak).days / (trough - peak).days if d <= trough else 77 + 0.3 * (d - trough).days)
+           for d in dates]
+    covid = next(s for s in st.evaluate_historical_stress_scenarios(pd.DataFrame({"nav_date": dates, "nav": nav}))["scenarios"]
+                 if s["id"] == "covid_march_2020")
+    assert covid["max_drawdown_pct"] == pytest.approx(-30.0, abs=0.01)
+    assert covid["peak_date"] == "2020-02-10" and covid["trough_date"] == "2020-03-23"

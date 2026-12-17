@@ -35,6 +35,9 @@ def growth_alternatives(codes: Sequence[int]) -> Dict[int, Dict[str, Any]]:
          AND g.option_type = 'Growth'
          AND g.scheme_code <> i.scheme_code
          AND g.scheme_name !~* 'idcw|dividend(?!\\s*yield)'
+         -- AMFI gives an unclaimed plan the fund's own base name and often "Growth": the
+         -- sibling must be the same kind of plan (app/plan_variant.py).
+         AND g.plan_variant IS NOT DISTINCT FROM i.plan_variant
         LEFT JOIN LATERAL (
             SELECT nav_date FROM nav_history
             WHERE scheme_code = g.scheme_code ORDER BY nav_date DESC LIMIT 1

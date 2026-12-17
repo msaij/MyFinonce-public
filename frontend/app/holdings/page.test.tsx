@@ -4,7 +4,7 @@ import { createRoot, Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import type { HoldingsSummary, Position, Transaction } from "@/lib/api/holdings";
+import type { BackupStatus, HoldingsSummary, Position, Transaction } from "@/lib/api/holdings";
 import { ApiError } from "@/lib/api/client";
 
 (globalThis as { React?: typeof React }).React = React;
@@ -72,6 +72,12 @@ const summary = (over: Partial<HoldingsSummary["kpis"]> = {}): HoldingsSummary =
   },
 });
 
+const backupStatus = (over: Partial<BackupStatus> = {}): BackupStatus => ({
+  automatic: true, folder: "C:/Users/me/Documents/MyFinonce-backups/holdings", every_minutes: 2,
+  last_backup_at: new Date(Date.now() - 5 * 60000).toISOString(), last_file: "holdings-20241230-100000.json",
+  changed_since_backup: false, error: null, error_at: null, ...over,
+});
+
 const buy = { id: 7, portfolio_id: 1, scheme_code: 1001, txn_type: "BUY", trade_date: "2024-01-02", amount: "1000.00", units: "100.000000",
   nav: "10.0000", nav_source: "amfi_auto", stamp_duty: "0.00", switch_group: null, notes: null, deleted_at: null,
   display_name: "Alpha Fund (Direct - Growth) [1001]" } as Transaction;
@@ -92,7 +98,7 @@ describe("Holdings page", () => {
     api.getRecentChanges.mockResolvedValue({ empty: true, windows: [] });
     api.getMonthlyEarnings.mockResolvedValue({ empty: true, months: [] });
     api.listTransactions.mockResolvedValue([buy]);
-    api.getBackupStatus.mockResolvedValue({ last_backup_at: "2024-12-30T10:00:00+00:00", days_since_backup: 1.2, changed_since_backup: false, backup_due: false, remind_after_days: 7 });
+    api.getBackupStatus.mockResolvedValue(backupStatus());
     nav.search = "tab=holdings";
   });
   afterEach(() => {
@@ -116,6 +122,15 @@ describe("Holdings page", () => {
     }
   };
   const button = (label: string) => [...container.querySelectorAll("button")].find((b) => b.textContent === label);
+
+  it("puts 'vs avg funds' under Total gain, not under the forward-looking Earning now", async () => {
+    api.getHoldingsSummary.mockResolvedValue(summary({ gain_vs_peers: 851.11, peer_gain: 51691.1, earning_now_pct: 6.87, earning_now_per_day: 1034 }));
+    await render();
+    const text = container.textContent ?? "";
+    // Total gain's line: "... after stamp duty · +₹851.11 vs avg funds"; Earning now's ends at "a day".
+    expect(text).toMatch(/vs avg funds/);
+    expect(text).not.toMatch(/a day · [+−-]?₹[\d,.]+ vs avg funds/);
+  });
 
   it("totals the 1D column over every fund, one closed today included, so it equals the tile", async () => {
     await render();
@@ -164,16 +179,28 @@ describe("Holdings page", () => {
     expect(button("Retry")).toBeTruthy();
   });
 
-  it("says when rows can't be applied and asks for a backup when one is due", async () => {
+  it("says when rows can't be applied, and never asks for a backup", async () => {
     api.getHoldingsSummary.mockResolvedValue(summary({
       ledger_errors: [{ txn_id: 9, scheme_code: 1001, trade_date: "2024-06-01", message: "Redeems 150 units but only 100 were held", portfolio_id: 1 }],
     }));
-    api.getBackupStatus.mockResolvedValue({ last_backup_at: null, days_since_backup: null, changed_since_backup: true, backup_due: true, remind_after_days: 7 });
+    api.getBackupStatus.mockResolvedValue(backupStatus({ last_backup_at: null, last_file: null, changed_since_backup: true }));
     await render();
     const text = container.textContent ?? "";
     expect(text).toContain("can't be applied as recorded");
     expect(text).toContain("#9");
-    expect(text).toContain("You haven't downloaded a backup yet.");
+    expect(text).not.toMatch(/backup (is )?due|haven't downloaded|keep a recent copy/i);
+  });
+
+  it("shows the automatic backup quietly, and warns only when one fails", async () => {
+    await render();
+    expect(container.textContent).toContain("Backed up automatically 5 min ago to C:/Users/me/Documents/MyFinonce-backups/holdings.");
+    act(() => root.unmount());
+    root = createRoot(container);
+    api.getBackupStatus.mockResolvedValue(backupStatus({ error: "the backup folder /holdings-backups does not exist", error_at: new Date().toISOString() }));
+    await render();
+    const text = container.textContent ?? "";
+    expect(text).toContain("The automatic backup of your holdings failed just now: the backup folder /holdings-backups does not exist.");
+    expect(text).toContain("The last good copy is from 5 min ago.");
   });
 
   it("deletes a transaction with an undo that restores the same row", async () => {

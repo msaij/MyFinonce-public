@@ -83,8 +83,7 @@ export function buildCorrelationHeatmapFigure({
   }
 
   const computedHeight = height ?? Math.max(380, n * 45 + 100);
-  const isDark = typeof document !== "undefined" && document.documentElement.classList.contains("dark");
-  const textColor = isDark ? "#F8FAFC" : "#0F172A";
+  const textColor = "#0F172A";
 
   return {
     data: [trace],

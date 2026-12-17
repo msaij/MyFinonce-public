@@ -11,6 +11,7 @@ import datetime
 import pytest
 from fastapi.testclient import TestClient
 
+from app.sync import scheduler
 from app.core.config import settings
 from app.db import connection
 from app.db import queries as db
@@ -24,7 +25,7 @@ DATES = [START + datetime.timedelta(days=i) for i in range(N_DAYS)]
 @pytest.fixture()
 def client(pg_db, monkeypatch):
     # TestClient(app) triggers the real startup event, including
-    # amfi_sync.ensure_sync_daemon_running() -- force this off regardless of the
+    # scheduler.ensure_sync_daemon_running() -- force this off regardless of the
     # container's real ENABLE_SYNC_DAEMON env var (defaults True as of Phase 9), or
     # every test run spins up a real background daemon thread that makes real
     # network calls to live AMFI servers (confirmed the hard way: a 21,124-row TER
@@ -65,6 +66,15 @@ def test_quant_endpoint_strips_regression_points_from_the_response(client):
 def test_quant_endpoint_maps_service_error_to_422(client):
     resp = client.get("/api/quant/999999", params={"start_date": DATES[0].isoformat(), "end_date": DATES[-1].isoformat()})
     assert resp.status_code == 422
+
+
+@pytest.mark.parametrize("path", ["/api/quant/111", "/api/quant/111/factors", "/api/quant/111/tail-risk"])
+def test_the_risk_free_rate_is_bounded_like_compare_and_holdings(client, path):
+    """650 for 6.50 used to go straight into Sharpe, alpha and the factor regression."""
+    window = {"start_date": DATES[0].isoformat(), "end_date": DATES[-1].isoformat()}
+    for bad in (-1, 650):
+        resp = client.get(path, params={**window, "risk_free_rate_pct": bad})
+        assert resp.status_code == 422, (path, bad)
 
 
 # --- /factors window contract (ported from the retired adversarial suites) -----------

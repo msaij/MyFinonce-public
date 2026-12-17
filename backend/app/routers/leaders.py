@@ -25,10 +25,9 @@ def get_rotation(
     plan_type: Optional[str] = None,
     option_type: Optional[str] = None,
 ) -> dict:
-    # Always computed for the whole market, then narrowed: computed per class, the
-    # "Market (median fund)" row (market_period_median, from the funds left after the
-    # filter) became that class's median. One cached result per window also makes
-    # switching class instant. A new dict, so the cached result is never modified.
+    # Always computed for the whole market, then narrowed: the market medians stay the whole
+    # market's whatever class is picked, and one cached result per window makes switching
+    # class instant. A new dict, so the cached result is never modified.
     res = sanitize_floats(db.get_category_rotation(
         start_date=params.window_date(start, "start"), end_date=params.window_date(end, "end"),
         plan_type=params.plan_type(plan_type), option_type=params.option_type(option_type), broad_cat="All Categories"))

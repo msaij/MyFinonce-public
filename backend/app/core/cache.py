@@ -4,8 +4,8 @@ backend. See the migration plan's "cache replacement" section
 
 `cachetools.TTLCache` directly rather than a framework like fastapi-cache2 --
 that brings a Redis-backend abstraction this single-process, single-user app
-doesn't need. One 600s TTL convention everywhere, matching what the
-Streamlit app already used (_CACHE_TTL in fetcher/db.py).
+doesn't need. The default 600s TTL matches what the Streamlit app used
+(_CACHE_TTL in fetcher/db.py); market-data caches use MARKET_DATA_TTL_SECONDS.
 
 `db.connection.bump_data_version()` calls `clear_all_caches()` where the
 original called `st.cache_data.clear()` -- same blunt "wipe every cache on
@@ -27,6 +27,7 @@ cause it, and no wait can hang a request.
 """
 
 import functools
+import logging
 import threading
 from typing import Any, Callable, Dict
 
@@ -35,6 +36,13 @@ from cachetools import TTLCache
 
 
 _FLIGHT_WAIT_SECONDS = 120
+
+#: For results computed only from market data (NAVs, the performance table, TER, AMFI's
+#: fund snapshot). Every write to those clears every cache (bump_data_version), so the
+#: expiry is only a backstop. At 600 s it recomputed the Overview's 5 s market ranking on
+#: every visit more than ten minutes after the last, for data that changes at night.
+#: Not for anything that reads the clock or the holdings ledger; those keep the default.
+MARKET_DATA_TTL_SECONDS = 24 * 3600
 
 
 class NoCache:
@@ -154,6 +162,26 @@ def cached(ttl: int = 600, maxsize: int = 256) -> Callable:
     return decorator
 
 
+#: Clearers of the caches a module keeps for itself (keyed on a series' shape, say), which
+#: are not @cached functions but must still be dropped when the data changes.
+_clear_hooks: list[Callable[[], None]] = []
+
+
+def on_clear(fn: Callable[[], None]) -> Callable[[], None]:
+    """Registers `fn` to run on every clear_all_caches() -- every bump_data_version(). For a
+    module's own cache: keyed on a series' length and end points, it kept serving a result
+    computed before a NAV restatement or split repair changed the middle of that series."""
+    _clear_hooks.append(fn)
+    return fn
+
+
+def generation() -> int:
+    """The current clear count. A module cache reads it before computing and stores the
+    result only if it has not moved: a computation that straddled a clear would otherwise
+    store its pre-clear result after the clear (what `cached()` already guards against)."""
+    return _generation
+
+
 def clear_all_caches() -> None:
     global _generation
     with _generation_lock:
@@ -161,3 +189,8 @@ def clear_all_caches() -> None:
     for cache in _registries:
         with cache.lock:
             cache.clear()
+    for hook in _clear_hooks:
+        try:
+            hook()
+        except Exception:
+            logging.getLogger(__name__).exception("A cache-clear hook failed")

@@ -133,6 +133,9 @@ export interface Position {
   day_base?: number;
   /** The NAV date the 1D move starts from: the day before latest_date, or earlier after a gap. */
   prev_nav_date?: string | null;
+  /** Market days the 1D move spans: 1 for an ordinary move (a weekend or holiday included),
+   *  more when the fund skipped NAVs or publishes weekly; 0 for a liquid fund's weekend day. */
+  move_market_days?: number | null;
   /** What the fund earns at today's rates, annualised (see earning_now_method); null for
    *  equity funds and funds younger than their window. */
   earning_now_pct?: number | null;
@@ -242,13 +245,18 @@ export interface HoldingsKpis {
   peer_comparison_incomplete?: string[];
 }
 
-/** When the ledger was last downloaded as a backup, and whether a new one is due. */
+/** What the automatic ledger backup last did. The owner is never asked to take one. */
 export interface BackupStatus {
+  automatic: boolean;
+  /** The backup folder as the owner sees it on their disk. */
+  folder: string;
+  every_minutes: number;
   last_backup_at: string | null;
-  days_since_backup: number | null;
+  last_file: string | null;
   changed_since_backup: boolean;
-  backup_due: boolean;
-  remind_after_days: number;
+  /** Set while the latest attempt failed; cleared by the next copy that succeeds. */
+  error: string | null;
+  error_at: string | null;
 }
 
 export interface HoldingsSummary {

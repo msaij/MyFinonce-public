@@ -51,31 +51,14 @@ class TestFeeDragUnit:
         assert e_10y > 10.0 * e_1y
 
     def test_three_tier_attribution_reconstitution(self):
-        """Total drag decomposes into Operating Drag and Distribution Drag."""
-        ter_d = 0.0080
-        ter_r = 0.0190
-        res = fee_drag.compute_fee_drag_attribution(0.14, 0.129, ter_d, ter_r, initial_capital=100000.0)
-
-        alpha_iso = res["alpha_isolation"]
-        assert math.isclose(alpha_iso["operating_drag_pct"], round(ter_d * 100.0, 4), abs_tol=1e-3)
-        assert math.isclose(alpha_iso["distribution_drag_pct"], round((ter_r - ter_d) * 100.0, 4), abs_tol=1e-3)
-
-    def test_gross_alpha_vs_net_alpha_isolation(self):
-        """Gross Alpha = Direct Net Alpha + avg(TER_Direct)."""
-        direct_alpha = 4.20
-        regular_alpha = 3.10
-        ter_d = 0.0070
-        ter_r = 0.0180
-
-        res = fee_drag.compute_fee_drag_attribution(
-            0.15, 0.139, ter_d, ter_r, direct_alpha=direct_alpha, regular_alpha=regular_alpha
-        )
-        alpha_iso = res["alpha_isolation"]
-
-        expected_gross = direct_alpha + (ter_d * 100.0)
-        assert math.isclose(alpha_iso["gross_alpha_pct"], expected_gross, abs_tol=1e-3)
-        assert math.isclose(alpha_iso["net_alpha_direct_pct"], direct_alpha, abs_tol=1e-3)
-        assert math.isclose(alpha_iso["net_alpha_regular_pct"], regular_alpha, abs_tol=1e-3)
+        """Total drag decomposes into Operating Drag (W_gross - W_D) and Distribution Drag
+        (W_D - W_R), horizon by horizon."""
+        res = fee_drag.compute_fee_drag_attribution(0.14, 0.129, 0.0080, 0.0190, initial_capital=100000.0)
+        for h, row in res["horizons"].items():
+            total = row["wealth_gross"] - row["wealth_regular"]
+            assert math.isclose(row["operating_drag_wealth"] + row["distribution_drag_wealth"], total, abs_tol=0.05), h
+            assert math.isclose(row["distribution_drag_wealth"], row["wealth_direct"] - row["wealth_regular"], abs_tol=0.05), h
+        assert "alpha_isolation" not in res
 
     def test_boundary_zero_ter_differential(self):
         """When Direct and Regular have identical CAGR and TER, drag is 0.0."""

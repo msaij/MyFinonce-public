@@ -40,6 +40,16 @@ def test_info_item_separates_links_from_text():
     assert quoted == {"title": "Max retail", "value": "Rs. 2,00,000", "url": None}
 
 
+def test_only_web_links_reach_the_page():
+    """The page renders these as <a href>: a script URL in NSE's HTML would be clickable."""
+    script = nse._info_item("Notice", "<a href='javascript:alert(1)'>Read</a>")
+    assert script == {"title": "Notice", "value": "Read", "url": None}
+    assert nse._info_item("Doc", "<a href=data:text/html;base64,PHM+>x</a>")["url"] is None
+    assert nse._info_item("Doc", "<a href='/companies-listing/x.pdf'>x</a>")["url"] == "https://www.nseindia.com/companies-listing/x.pdf"
+    assert nse._web_link("//evil.example/x") is None
+    assert nse._web_link("HTTPS://nsearchives.nseindia.com/a.pdf") == "HTTPS://nsearchives.nseindia.com/a.pdf"
+
+
 def test_current_issues_normalises_bid_figures(monkeypatch):
     _fake_nse(monkeypatch, {("/api/ipo-current-issue", ()): [{
         "companyName": "Orient Cables (India) Limited", "symbol": "ORIENTCABL", "series": "EQ",
@@ -96,3 +106,15 @@ def test_issue_detail_drops_placeholder_rows_and_header_row(monkeypatch):
         {"price": "272", "qty_lakh": 106.869, "cumulative_qty": 19685765},
         {"price": "Cut-off", "qty_lakh": 89.989, "cumulative_qty": 8998880},
     ]
+
+
+def test_an_error_object_in_place_of_the_listing_is_reported_as_nse_unavailable(monkeypatch):
+    """NSE answers some errors as {"msg": ...} with HTTP 200; iterated as issues it crashed the
+    request with an AttributeError instead of reporting NSE unavailable."""
+    import pytest
+    from app import nse_ipo_client as nse
+    monkeypatch.setattr(nse._nse, "get_json", lambda *a, **k: {"msg": "Resource not available"})
+    with pytest.raises(nse.NseUnavailable, match="not a list"):
+        nse.current_issues()
+    with pytest.raises(nse.NseUnavailable, match="not a list"):
+        nse.upcoming_issues()

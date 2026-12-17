@@ -57,7 +57,6 @@ describe("Plotly library hoversort support", () => {
   it("auto-injects hovermode: 'x unified' when multiple line traces exist and hovermode is unset", () => {
     const layout = getPlotlyChartLayout(
       {},
-      false,
       [
         { type: "scatter", mode: "lines", name: "Fund 1" },
         { type: "scatter", mode: "lines", name: "Fund 2" },
@@ -70,7 +69,6 @@ describe("Plotly library hoversort support", () => {
   it("preserves custom hovermode even if multiple line traces exist", () => {
     const layout = getPlotlyChartLayout(
       { hovermode: "closest" },
-      false,
       [
         { type: "scatter", mode: "lines", name: "Fund 1" },
         { type: "scatter", mode: "lines", name: "Fund 2" },
